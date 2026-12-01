@@ -82,7 +82,7 @@ services:
     command: >
       watchmedo auto-restart
       --directory=/app/backend/openmlr
-      --pattern=*.py
+      --pattern='*.py;**/*.py'
       --recursive
       --
       celery -A openmlr.celery_app worker
