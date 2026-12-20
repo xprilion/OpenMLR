@@ -1,9 +1,9 @@
 """Web search tool — Brave Search API with retry logic."""
 
 import logging
-import os
 
 from ..agent.types import ToolSpec
+from ..provider_context import provider_env
 from .http_utils import RateLimitError, fetch_with_retry
 
 log = logging.getLogger(__name__)
@@ -36,7 +36,7 @@ def create_search_tools() -> list[ToolSpec]:
 
 async def _handle_web_search(query: str, count: int = 5, **kwargs) -> tuple[str, bool]:
     """Search the web using Brave Search with retry logic."""
-    api_key = os.environ.get("BRAVE_API_KEY")
+    api_key = provider_env("BRAVE_API_KEY")
     if not api_key:
         return "BRAVE_API_KEY not configured. Set it in Settings > Providers.", False
 

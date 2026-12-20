@@ -45,6 +45,37 @@ OpenMLR is a full-stack application with three packages:
      └───────────┘ └───────────┘ └───────────┘
 ```
 
+## Minimal research core
+
+The UI has four views: Research, Paper, Files and Terminal. The agent owns the
+research workflow; specialized experiment, dataset, statistics and publication
+capabilities are tools rather than separate studio applications. The paper view
+reads and edits the agent's persisted `paper-meta-{conversation_id}` resource,
+with saved Markdown, LaTeX and BibTeX sources under `papers/paper-{conversation_id}/`.
+An optimistic section-content check rejects stale manual revisions.
+
+`tool_catalog` searches built-in and MCP tools and loads up to six specialist
+schemas for the next step. Previously loaded optional schemas are replaced so
+a long session does not accumulate the whole catalog. Tool mode restrictions
+still apply to discovery and execution. Dependent tool calls execute in order.
+
+Context limits include the system prompt, tool schemas, messages and tool
+arguments, with space reserved for the response. Local model capacity defaults
+to 4,096 tokens until explicitly configured. Compaction preserves complete tool
+call/result groups, and resumed sessions restore tool protocol metadata. Older
+results without protocol metadata are replayed as saved context.
+
+Provider credentials are session-scoped and source credentials use async context
+variables. Background jobs reload user settings, and title/research helper calls
+inherit local and custom provider configuration. SQLite is the default native
+store; PostgreSQL, Redis and Celery remain available for larger deployments.
+`docker-compose.local.yml` runs a single app with persisted local volumes.
+
+Manuscript checks catch empty/placeholder sections and missing or duplicate
+citation keys in Markdown and LaTeX. They do not validate source authenticity or
+scientific claims. Compilation requires a real engine and successful passes;
+static syntax validation is reported separately from a produced PDF.
+
 ## Database Schema
 
 ```sql
@@ -124,7 +155,7 @@ Events published to Redis pub/sub
 Web process relays events to SSE clients
 ```
 
-**Interrupt flow**: When a user clicks Stop, the web process publishes an interrupt signal to Redis. The worker receives it and actually kills the running task — not just a flag check on the next iteration.
+**Interrupt flow**: When a user clicks Stop, the web process publishes a signal to Redis. The worker polls for it and cancels the agent session. Tool-specific process cancellation is separate from ending the agent turn.
 
 ## Per-Conversation Processing
 

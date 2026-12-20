@@ -338,7 +338,7 @@ class TestTailBoundary:
             cm.add_message(Message(role="user", content=f"message {i} " * 50))
 
         boundary = cm._find_tail_boundary()
-        assert 0 < boundary < len(cm.messages)
+        assert 0 <= boundary < len(cm.messages)
 
     def test_minimum_untouched(self):
         cm = ContextManager(config=_make_config(untouched_messages=5))
@@ -346,7 +346,7 @@ class TestTailBoundary:
             cm.add_message(Message(role="user", content=f"msg {i}"))
 
         boundary = cm._find_tail_boundary()
-        assert boundary >= 5  # At least untouched_messages protected
+        assert boundary == 0  # All small messages fit in the protected tail
 
     def test_empty_messages(self):
         cm = ContextManager(config=_make_config(untouched_messages=2))

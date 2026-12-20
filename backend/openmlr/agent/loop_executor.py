@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import re
 import time
+from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
-from ..config import AgentConfig
+from ..config import AgentConfig, get_context_window
+from .context import estimate_tokens, truncate_text
 from .llm import LLMProvider
 from .ml_debugger import diagnose_ml_error
 from .session import Session
@@ -22,6 +27,7 @@ async def stream_llm_call(
     content_buffer = ""
     tool_calls: list[ToolCall] = []
     usage_data = None
+    finish_reason = "stop"
     thinking_started: float | None = None
     was_thinking = False
 
@@ -79,6 +85,8 @@ async def stream_llm_call(
                     },
                 )
             )
+        elif isinstance(chunk, dict) and chunk.get("event") == "finish":
+            finish_reason = chunk.get("reason", "stop")
         elif isinstance(chunk, dict) and chunk.get("event") == "usage":
             usage_data = chunk.get("usage")
 
@@ -97,7 +105,7 @@ async def stream_llm_call(
     return LLMResult(
         content=content_buffer,
         tool_calls=tool_calls,
-        finish_reason="tool_calls" if tool_calls else "stop",
+        finish_reason="tool_calls" if tool_calls and finish_reason != "length" else finish_reason,
         usage=usage_data,
     )
 
@@ -155,7 +163,7 @@ async def execute_tool(
             diag = diagnose_ml_error(output)
             if diag and diag.remedy_prompt:
                 output = f"{output}\n\n{diag.remedy_prompt}"
-        return output, success
+        return await bound_tool_output(session, tool_call, output), success
     except Exception as e:
         err_msg = f"Tool execution error: {str(e)}"
         diag = diagnose_ml_error(err_msg)
@@ -175,3 +183,33 @@ async def compact_llm_call(messages: list[dict[str, Any]], config: AgentConfig) 
     """Helper: make an LLM call for context compaction."""
     result = await LLMProvider.generate(messages, config)
     return result.content or ""
+
+
+async def bound_tool_output(session: Session, tool_call: ToolCall, output: str) -> str:
+    """Persist full evidence while keeping each tool result useful in a small context."""
+    budget = min(4096, get_context_window(session.config) // 6)
+    if estimate_tokens(output) <= budget:
+        return output
+    location = ""
+    if session.workspace_path:
+        name = re.sub(r"[^A-Za-z0-9_-]", "_", tool_call.name)[:50]
+        relative = f"research/tool_results/{name}-{uuid4().hex[:12]}.txt"
+        target = Path(session.workspace_path) / relative
+
+        def save():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(output, encoding="utf-8")
+
+        try:
+            await asyncio.to_thread(save)
+            location = (
+                f" Full output saved to {relative}; use read with offset/limit for more evidence."
+            )
+            await session.emit(
+                AgentEvent(event_type="workspace_files_changed", data={"path": relative})
+            )
+        except OSError:
+            location = " Full output could not be saved; repeat the query with a smaller limit before relying on omitted evidence."
+    else:
+        location = " Repeat the query with a smaller limit to inspect omitted evidence."
+    return truncate_text(output, budget - 100) + "\n[Output excerpt." + location + "]"

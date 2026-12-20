@@ -27,7 +27,7 @@ def get_api_key(
     mn = model_name.lower()
     cp = find_custom_provider(model_name, custom_providers)
     if cp:
-        return cp.get("api_key")
+        return cp.get("api_key") or "not-needed"
     if mn.startswith("openai/"):
         return os.environ.get("OPENAI_API_KEY")
     if mn.startswith("anthropic/"):

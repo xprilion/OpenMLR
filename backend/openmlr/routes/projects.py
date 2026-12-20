@@ -518,7 +518,11 @@ async def read_file(
     if text_response is not None:
         return text_response
 
-    return FileResponse(str(target), filename=target.name)
+    return FileResponse(
+        str(target),
+        filename=target.name,
+        content_disposition_type="inline" if target.suffix.lower() == ".pdf" else "attachment",
+    )
 
 
 @router.put("/{project_uuid}/files/{file_path:path}")

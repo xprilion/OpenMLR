@@ -70,7 +70,7 @@ class TestAgentSettings:
         assert resp.status_code == 200
         assert resp.json() == {"ok": True}
 
-    async def test_update_provider_key_sets_env(
+    async def test_update_provider_key_is_user_scoped(
         self, auth_client: AsyncClient, db_session: AsyncSession, test_user
     ):
         resp = await auth_client.put(
@@ -78,7 +78,8 @@ class TestAgentSettings:
             json={"value": "sk-test-key"},
         )
         assert resp.status_code == 200
-        assert os.environ["OPENAI_API_KEY"] == "sk-test-key"
+        assert await ops.get_user_setting(db_session, test_user.id, "providers", "openai_api_key") == "sk-test-key"
+        assert os.environ.get("OPENAI_API_KEY") != "sk-test-key"
 
     async def test_settings_require_auth(self, client: AsyncClient):
         resp = await client.get("/api/settings")
@@ -124,7 +125,7 @@ class TestProviders:
         assert "papers" in hf["categories"]
         assert "docs_url" in hf
 
-    async def test_huggingface_token_sets_env(
+    async def test_huggingface_token_is_user_scoped(
         self, auth_client: AsyncClient, db_session, test_user
     ):
         resp = await auth_client.put(
@@ -132,7 +133,8 @@ class TestProviders:
             json={"value": "hf_test_token_123"},
         )
         assert resp.status_code == 200
-        assert os.environ.get("HF_TOKEN") == "hf_test_token_123"
+        assert await ops.get_user_setting(db_session, test_user.id, "providers", "hf_token") == "hf_test_token_123"
+        assert os.environ.get("HF_TOKEN") != "hf_test_token_123"
 
     async def test_huggingface_token_in_config_allowlist(self, auth_client: AsyncClient):
         resp = await auth_client.post(
@@ -140,7 +142,7 @@ class TestProviders:
             json={"HF_TOKEN": "hf_from_config"},
         )
         assert resp.status_code == 200
-        assert os.environ.get("HF_TOKEN") == "hf_from_config"
+        assert os.environ.get("HF_TOKEN") != "hf_from_config"
 
 
 class TestAppStatus:

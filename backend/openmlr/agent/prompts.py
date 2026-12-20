@@ -7,7 +7,7 @@ from pathlib import Path
 import yaml
 from jinja2 import Template
 
-from ..config import AgentConfig
+from ..config import AgentConfig, get_context_window
 from .types import ToolSpec
 
 PROMPT_DIR = Path(__file__).parent.parent.parent / "configs" / "prompts"
@@ -42,6 +42,12 @@ def build_system_prompt(
         # Fallback: inline prompt
         template_str = _fallback_prompt()
 
+    if config:
+        # Reserve most of a small window for tools, the current task and results.
+        per_context = max(128, min(1500, get_context_window(config) // 16))
+        project_context = _bounded_context(project_context, per_context)
+        memory_context = _bounded_context(memory_context, per_context)
+        knowledge_context = _bounded_context(knowledge_context, per_context)
     cwd = os.getcwd()
     now = datetime.now(UTC)
 
@@ -101,3 +107,14 @@ For any implementation task:
 
 [Session context: Date={{ date }}, Time={{ time }}, User={{ username }}, CWD={{ cwd }}]
 """
+
+
+def _bounded_context(text: str, tokens: int) -> str:
+    from .context import estimate_tokens
+
+    if estimate_tokens(text) <= tokens:
+        return text
+    from .context import truncate_text
+
+    excerpt = truncate_text(text, tokens - 32)
+    return excerpt + "\n[Context excerpt; read workspace instructions/notes for full details.]"

@@ -1,0 +1,27 @@
+# Local-first deployment: a single app with a persisted SQLite database.
+# Build the current checkout: docker compose -f docker-compose.local.yml up --build
+services:
+  web:
+    build: .
+    ports:
+      - "127.0.0.1:3000:3000"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      DATABASE_URL: sqlite+aiosqlite:////app/data/openmlr.db
+      USE_BACKGROUND_JOBS: "false"
+      USE_REDIS_PUBSUB: "false"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - localdata:/app/data
+      - localworkspaces:/app/.workspaces
+      - localkeys:/app/.keys
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+volumes:
+  localdata:
+  localworkspaces:
+  localkeys:

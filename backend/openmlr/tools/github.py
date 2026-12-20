@@ -1,9 +1,9 @@
 """GitHub tools — code search, repo listing, file reading, paper implementations."""
 
 import logging
-import os
 
 from ..agent.types import ToolSpec
+from ..provider_context import provider_env
 from .http_utils import RateLimitError, fetch_with_retry
 
 log = logging.getLogger(__name__)
@@ -12,7 +12,7 @@ GITHUB_API = "https://api.github.com"
 
 
 def _headers() -> dict:
-    token = os.environ.get("GITHUB_TOKEN")
+    token = provider_env("GITHUB_TOKEN")
     h = {"Accept": "application/vnd.github+json"}
     if token:
         h["Authorization"] = f"Bearer {token}"

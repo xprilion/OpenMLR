@@ -15,6 +15,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from ..agent.types import ToolSpec
 from ..services.bibtex_validator import validate_bibtex
@@ -93,7 +94,9 @@ def validate_latex_syntax(tex_content: str) -> tuple[bool, list[str], list[str]]
                 env_stack.append((env_name, line_idx))
             else:
                 if not env_stack:
-                    errors.append(f"Line {line_idx}: '\\end{{{env_name}}}' with no matching '\\begin'")
+                    errors.append(
+                        f"Line {line_idx}: '\\end{{{env_name}}}' with no matching '\\begin'"
+                    )
                 else:
                     last_env, start_line = env_stack.pop()
                     if last_env != env_name:
@@ -207,25 +210,18 @@ def markdown_to_latex(
     bib_content: str | None = None,
 ) -> str:
     """Convert Markdown draft content to a structured, compilable LaTeX document."""
-    author_block = "OpenMLR Autonomous Research Agent"
-    if author_info:
-        name = author_info.get("name", "Author")
-        affil = author_info.get("affiliation", "")
-        email = author_info.get("email", "")
-        author_block = name
-        if affil:
-            author_block += f"\\\\ \\small {affil}"
-        if email:
-            author_block += f"\\\\ \\small \\texttt{{{email}}}"
+    from .markdown_latex import escape_text, markdown_body
 
-    tex_body = markdown_content
-    tex_body = re.sub(r"^[ \t]*###[ \t]+(.*)$", r"\\subsubsection{\1}", tex_body, flags=re.MULTILINE)
-    tex_body = re.sub(r"^[ \t]*##[ \t]+(.*)$", r"\\section{\1}", tex_body, flags=re.MULTILINE)
-    tex_body = re.sub(r"^[ \t]*#[ \t]+(.*)$", r"", tex_body, flags=re.MULTILINE)
-    tex_body = re.sub(r"\*\*([^*]+)\*\*", r"\\textbf{\1}", tex_body)
-    tex_body = re.sub(r"\*([^*]+)\*", r"\\textit{\1}", tex_body)
-    tex_body = re.sub(r"\[@([a-zA-Z0-9_\-:]+)\]", r"\\cite{\1}", tex_body)
-    tex_body = tex_body.strip()
+    # Authorship comes from the researcher's settings, never invented agent authors.
+    author_block = ""
+    if author_info:
+        author_block = escape_text(author_info.get("name", ""))
+        if author_info.get("affiliation"):
+            author_block += r"\\ \small " + escape_text(author_info["affiliation"])
+        if author_info.get("email"):
+            author_block += r"\\ \small \texttt{" + escape_text(author_info["email"]) + "}"
+    title = escape_text(title)
+    tex_body = markdown_body(markdown_content)
 
     latex_doc = f"""\\documentclass[11pt,a4paper]{{article}}
 \\usepackage[utf8]{{inputenc}}
@@ -262,6 +258,7 @@ async def compile_latex(
     work_dir: str | Path | None = None,
     output_filename: str = "paper.pdf",
     timeout: int = 60,
+    source_path: str | Path | None = None,
 ) -> LaTeXCompilationResult:
     """Compile LaTeX and BibTeX in a sandboxed directory to generate a PDF artifact."""
     start_time = time.perf_counter()
@@ -282,27 +279,32 @@ async def compile_latex(
     if not chosen_engine:
         elapsed = (time.perf_counter() - start_time) * 1000
         return LaTeXCompilationResult(
-            success=True,
+            success=False,
+            errors=["PDF was not compiled: no LaTeX engine is installed."],
             log="Static syntax analysis passed cleanly. Headless compiler not installed on host.",
             warnings=syntax_warnings
             + ["Headless compiler not found. Install 'tectonic' or 'texlive' for PDF rendering."],
             engine_used="static-validator",
             compilation_time_ms=elapsed,
-            suggested_fixes=["Install tectonic (`brew install tectonic`) for automated compilation."],
+            suggested_fixes=[
+                "Install tectonic (`brew install tectonic`) for automated compilation."
+            ],
         )
 
     use_temp = work_dir is None
     target_dir = Path(tempfile.mkdtemp(prefix="openmlr_latex_")) if use_temp else Path(work_dir)
     target_dir.mkdir(parents=True, exist_ok=True)
 
-    tex_path = target_dir / "document.tex"
-    tex_path.write_text(tex_content, encoding="utf-8")
+    tex_path = Path(source_path).resolve() if source_path else target_dir / "document.tex"
+    if not source_path:
+        tex_path.write_text(tex_content, encoding="utf-8")
+    source_dir = tex_path.parent
     if bib_content:
         (target_dir / "references.bib").write_text(bib_content, encoding="utf-8")
 
     full_log: list[str] = []
     compilation_success = False
-    out_pdf = target_dir / "document.pdf"
+    out_pdf = target_dir / f"{tex_path.stem}.pdf"
 
     try:
         if chosen_engine == "tectonic":
@@ -314,39 +316,61 @@ async def compile_latex(
                 str(tex_path),
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
-                cwd=str(target_dir),
+                cwd=str(source_dir),
             )
             stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
             full_log.extend([stdout.decode(errors="replace"), stderr.decode(errors="replace")])
             compilation_success = proc.returncode == 0 and out_pdf.exists()
         else:
-            passes = [[chosen_engine, "-interaction=nonstopmode", "-halt-on-error", "document.tex"]]
+            latex_pass = [
+                chosen_engine,
+                "-interaction=nonstopmode",
+                "-halt-on-error",
+                "-no-shell-escape",
+                "-output-directory=" + str(target_dir),
+                str(tex_path),
+            ]
+            passes = [latex_pass]
             if bib_content:
-                passes.extend([
-                    ["bibtex", "document"],
-                    [chosen_engine, "-interaction=nonstopmode", "-halt-on-error", "document.tex"],
-                    [chosen_engine, "-interaction=nonstopmode", "-halt-on-error", "document.tex"],
-                ])
+                passes.extend(
+                    [
+                        ["bibtex", tex_path.stem],
+                        latex_pass,
+                        latex_pass,
+                    ]
+                )
+            else:
+                passes.append(latex_pass)
+            all_passes_ok = True
             for cmd in passes:
                 proc = await asyncio.create_subprocess_exec(
                     *cmd,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
-                    cwd=str(target_dir),
+                    cwd=str(target_dir if cmd[0] == "bibtex" else source_dir),
                 )
                 stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
                 full_log.extend([stdout.decode(errors="replace"), stderr.decode(errors="replace")])
-                if proc.returncode != 0 and cmd[0] != "bibtex":
+                if proc.returncode != 0:
+                    all_passes_ok = False
                     break
-            compilation_success = out_pdf.exists()
+            compilation_success = all_passes_ok and out_pdf.exists()
 
     except TimeoutError:
+        if proc.returncode is None:
+            proc.kill()
+            await proc.communicate()
         full_log.append(f"\nCompilation timed out after {timeout} seconds.")
     except Exception as e:
         full_log.append(f"\nCompilation error: {e}")
 
     log_str = "\n".join(full_log)
     diagnostics = diagnose_latex_errors(log_str, tex_content)
+    compilation_success = (
+        compilation_success and not diagnostics["errors"] and not diagnostics["missing_citations"]
+    )
+    if not compilation_success and not diagnostics["errors"]:
+        diagnostics["errors"].append(log_str[-1000:] or "The compiler did not produce a PDF.")
     pdf_bytes = out_pdf.read_bytes() if (compilation_success and out_pdf.exists()) else None
     final_pdf_path = str(out_pdf) if (compilation_success and out_pdf.exists()) else None
     elapsed = (time.perf_counter() - start_time) * 1000
@@ -395,7 +419,14 @@ def create_latex_tool() -> ToolSpec:
                     "description": "Operation to perform",
                 },
                 "tex_content": {"type": "string", "description": "Raw LaTeX document string"},
-                "bib_content": {"type": "string", "description": "Optional raw BibTeX bibliography string"},
+                "tex_path": {
+                    "type": "string",
+                    "description": "Workspace .tex file to compile without passing a full manuscript through model context",
+                },
+                "bib_content": {
+                    "type": "string",
+                    "description": "Optional raw BibTeX bibliography string",
+                },
                 "markdown_content": {"type": "string", "description": "Markdown text to convert"},
                 "title": {"type": "string", "description": "Paper title"},
             },
@@ -408,6 +439,7 @@ def create_latex_tool() -> ToolSpec:
 async def _handle_latex_tool(
     operation: str,
     tex_content: str | None = None,
+    tex_path: str | None = None,
     bib_content: str | None = None,
     markdown_content: str | None = None,
     title: str = "Paper",
@@ -418,7 +450,10 @@ async def _handle_latex_tool(
     if operation == "check_engine":
         engine = get_available_latex_engine()
         if engine:
-            return f"LaTeX compiler engine available: '{engine}'. Supported engines: {LATEX_ENGINES}", True
+            return (
+                f"LaTeX compiler engine available: '{engine}'. Supported engines: {LATEX_ENGINES}",
+                True,
+            )
         return (
             f"No headless LaTeX engine found in PATH (searched: {LATEX_ENGINES}). "
             "Static syntax validator and Markdown converter are fully active.",
@@ -438,12 +473,18 @@ async def _handle_latex_tool(
         if bib_content:
             bib_res = validate_bibtex(bib_content, tex_content)
             report.append(f"\nBibTeX Citations: {bib_res.entries_count} entries")
+            if bib_res.errors:
+                report.append("Bibliography errors:\n" + "\n".join(bib_res.errors))
             if bib_res.missing_citations:
-                report.append(f"  Missing Citations ({len(bib_res.missing_citations)}): {', '.join(bib_res.missing_citations)}")
+                report.append(
+                    f"  Missing Citations ({len(bib_res.missing_citations)}): {', '.join(bib_res.missing_citations)}"
+                )
             if bib_res.unused_citations:
-                report.append(f"  Unused Citations ({len(bib_res.unused_citations)}): {', '.join(bib_res.unused_citations)}")
+                report.append(
+                    f"  Unused Citations ({len(bib_res.unused_citations)}): {', '.join(bib_res.unused_citations)}"
+                )
 
-        return "\n".join(report), is_valid
+        return "\n".join(report), is_valid and (not bib_content or bib_res.valid)
 
     if operation == "convert_markdown":
         if not markdown_content:
@@ -451,20 +492,55 @@ async def _handle_latex_tool(
         return markdown_to_latex(markdown_content, title=title, bib_content=bib_content), True
 
     if operation == "compile":
+        source = None
+        if tex_path:
+            if not session or not session.workspace_path:
+                return "A project workspace is required to compile a file.", False
+            root = Path(session.workspace_path).resolve()
+            source = (root / tex_path).resolve()
+            if not source.is_relative_to(root) or source.suffix != ".tex" or not source.is_file():
+                return "tex_path must be an existing .tex file inside the project workspace.", False
+            tex_content = source.read_text(encoding="utf-8")
+            bibliography = (source.parent / "references.bib").resolve()
+            if not bib_content and bibliography.is_relative_to(root) and bibliography.is_file():
+                bib_content = bibliography.read_text(encoding="utf-8")
         if not tex_content:
-            return "Provide 'tex_content' to compile.", False
-        res = await compile_latex(tex_content=tex_content, bib_content=bib_content)
+            return "Provide 'tex_content' or a workspace 'tex_path' to compile.", False
+        res = await compile_latex(
+            tex_content=tex_content, bib_content=bib_content, source_path=source
+        )
+        if res.success and session and session.workspace_path and res.pdf_bytes:
+            temporary_pdf = Path(res.pdf_path) if res.pdf_path else None
+            relative = f"outputs/papers/{source.stem if source else 'paper'}-{uuid4().hex[:8]}.pdf"
+            artifact = Path(session.workspace_path) / relative
+            artifact.parent.mkdir(parents=True, exist_ok=True)
+            artifact.write_bytes(res.pdf_bytes)
+            res.pdf_path = relative
+            if temporary_pdf and temporary_pdf.parent.name.startswith("openmlr_latex_"):
+                shutil.rmtree(temporary_pdf.parent, ignore_errors=True)
+            from ..agent.types import AgentEvent
+
+            await session.emit(
+                AgentEvent(event_type="workspace_files_changed", data={"path": relative})
+            )
+
         if res.success:
-            msg = f"LaTeX compilation succeeded ({res.engine_used}, {res.compilation_time_ms:.1f}ms)."
+            msg = (
+                f"LaTeX compilation succeeded ({res.engine_used}, {res.compilation_time_ms:.1f}ms)."
+            )
             if res.pdf_path:
                 msg += f" Output PDF: {res.pdf_path}"
             if res.warnings:
                 msg += "\nWarnings:\n" + "\n".join(f"  - {w}" for w in res.warnings[:5])
             return msg, True
         else:
-            msg = f"LaTeX compilation failed ({res.engine_used}).\nErrors:\n" + "\n".join(f"  - {e}" for e in res.errors[:5])
+            msg = f"LaTeX compilation failed ({res.engine_used}).\nErrors:\n" + "\n".join(
+                f"  - {e}" for e in res.errors[:5]
+            )
             if res.suggested_fixes:
-                msg += "\nSuggested Fixes:\n" + "\n".join(f"  - {f}" for f in res.suggested_fixes[:5])
+                msg += "\nSuggested Fixes:\n" + "\n".join(
+                    f"  - {f}" for f in res.suggested_fixes[:5]
+                )
             return msg, False
 
     return f"Unknown operation: {operation}", False

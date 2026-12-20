@@ -2,6 +2,26 @@
 
 Get OpenMLR running in under 2 minutes.
 
+## Local-first workspace
+
+```bash
+git clone https://github.com/xprilion/OpenMLR.git
+cd OpenMLR
+docker compose -f docker-compose.local.yml up --build -d
+```
+
+Open `http://localhost:3000`. This runs one container with a persisted SQLite
+database. Connect Ollama at `http://host.docker.internal:11434/v1` or LM Studio
+at `http://host.docker.internal:1234/v1` when the model server runs on your host.
+Choose an installed model, then match **Settings → Agent → Context window** to
+its server configuration. Cloud providers are optional.
+
+Use Research to plan and run work, Paper to inspect/revise the saved manuscript,
+and Files/Terminal for code and artifacts. Request specialist capabilities in
+the conversation; the agent loads their tools on demand.
+
+The larger deployment below remains useful for durable background jobs.
+
 ## Choose Your Path
 
 | I want to... | Method | Time |
@@ -76,7 +96,7 @@ For contributing or customizing OpenMLR.
 |------|---------|---------|
 | Python | 3.12+ | [python.org](https://www.python.org) |
 | uv | latest | `curl -LsSf https://astral.sh/uv/install.sh \| sh` |
-| Node.js | 20+ | [nodejs.org](https://nodejs.org) |
+| Node.js | 22.13+ | [nodejs.org](https://nodejs.org) |
 | pnpm | 9+ | `npm i -g pnpm` |
 
 ### Setup

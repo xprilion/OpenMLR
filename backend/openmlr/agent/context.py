@@ -1,9 +1,10 @@
 """ContextManager — message history, compaction, undo, token tracking."""
 
+import json
 import logging
 from dataclasses import dataclass, field
 
-from ..config import AgentConfig, get_model_max_tokens
+from ..config import AgentConfig, get_context_window
 from .types import Message, ToolCall
 
 _logger = logging.getLogger(__name__)
@@ -48,6 +49,7 @@ class ContextManager:
     system_prompt: str = ""
     running_token_count: int = 0
     _previous_summary: str = ""
+    tool_tokens: int = 0
 
     def add_message(self, msg: Message | dict) -> None:
         if isinstance(msg, dict):
@@ -70,7 +72,7 @@ class ContextManager:
             )
         self.messages.append(msg)
         # Proactively track token growth
-        self.running_token_count += estimate_tokens(msg.content or "")
+        self.running_token_count += _message_tokens(msg)
 
     def get_messages(self, include_system: bool = True) -> list[dict]:
         result = []
@@ -84,7 +86,12 @@ class ContextManager:
                     {
                         "id": tc.id,
                         "type": "function",
-                        "function": {"name": tc.name, "arguments": tc.arguments},
+                        "function": {
+                            "name": tc.name,
+                            "arguments": json.dumps(tc.arguments)
+                            if isinstance(tc.arguments, dict)
+                            else tc.arguments,
+                        },
                     }
                     for tc in msg.tool_calls
                 ]
@@ -97,25 +104,43 @@ class ContextManager:
 
     def get_token_usage(self) -> dict:
         """Return current token usage stats for the UI."""
-        model_max = get_model_max_tokens(self.config.model_name)
-        used = self.running_token_count
+        model_max = get_context_window(self.config)
+        used = (
+            self.running_token_count
+            + (estimate_tokens(self.system_prompt) if self.system_prompt else 0)
+            + self.tool_tokens
+        )
         ratio = used / model_max if model_max > 0 else 0
         return {"used": used, "max": model_max, "ratio": round(ratio, 3)}
 
+    def input_budget(self) -> int:
+        window = get_context_window(self.config)
+        reserve = min(self.config.max_output_tokens, window // 4)
+        return min(int(window * self.config.compact_threshold_ratio), window - reserve - 128)
+
+    def set_tools(self, tools: list[dict]) -> None:
+        self.tool_tokens = estimate_tokens(json.dumps(tools)) if tools else 0
+
     def needs_compaction(self) -> bool:
-        model_max = get_model_max_tokens(self.config.model_name)
-        threshold = int(model_max * self.config.compact_threshold_ratio)
-        return self.running_token_count > threshold
+        used = (
+            self.running_token_count
+            + (estimate_tokens(self.system_prompt) if self.system_prompt else 0)
+            + self.tool_tokens
+        )
+        return used > self.input_budget()
+
+    def refresh_tokens(self) -> None:
+        self.running_token_count = sum(_message_tokens(m) for m in self.messages)
 
     def undo_last_turn(self) -> int:
         removed = 0
         while self.messages and self.messages[-1].role != "user":
             msg = self.messages.pop()
-            self.running_token_count -= estimate_tokens(msg.content or "")
+            self.running_token_count -= _message_tokens(msg)
             removed += 1
         if self.messages and self.messages[-1].role == "user":
             msg = self.messages.pop()
-            self.running_token_count -= estimate_tokens(msg.content or "")
+            self.running_token_count -= _message_tokens(msg)
             removed += 1
         self.running_token_count = max(0, self.running_token_count)
         return removed
@@ -148,52 +173,44 @@ class ContextManager:
         Aligns to avoid splitting tool_call/tool_result pairs.
         Falls back to self.config.untouched_messages if budget protects fewer.
         """
-        model_max = get_model_max_tokens(self.config.model_name)
-        # Protect ~20% of the threshold budget as tail
-        tail_budget = int(model_max * self.config.compact_threshold_ratio * 0.20)
-
+        tail_budget = max(
+            128, (self.input_budget() - estimate_tokens(self.system_prompt) - self.tool_tokens) // 3
+        )
         accumulated = 0
         boundary = len(self.messages)
         for i in range(len(self.messages) - 1, -1, -1):
-            tokens = estimate_tokens(self.messages[i].content or "")
-            if accumulated + tokens > tail_budget:
+            tokens = _message_tokens(self.messages[i])
+            if accumulated + tokens > tail_budget and boundary < len(self.messages):
                 break
             accumulated += tokens
             boundary = i
-
-        # Don't protect fewer than untouched_messages
-        min_boundary = max(0, len(self.messages) - self.config.untouched_messages)
-        boundary = min(boundary, min_boundary)
-
-        # Align boundary backward to avoid splitting tool_call/tool_result pairs
-        while boundary > 0 and boundary < len(self.messages):
-            msg = self.messages[boundary]
-            # If we're landing on a tool result, walk back to include the assistant+tool_calls
-            if msg.role == "tool":
-                boundary -= 1
-            else:
-                break
-
-        return max(self.config.untouched_messages, boundary)
+        while boundary > 0 and self.messages[boundary].role == "tool":
+            boundary -= 1
+        return boundary
 
     def _patch_dangling_tool_calls(self) -> None:
         i = 0
         while i < len(self.messages):
             msg = self.messages[i]
             if msg.role == "assistant" and msg.tool_calls:
-                for tc in msg.tool_calls:
-                    has_result = any(
-                        m.role == "tool" and m.tool_call_id == tc.id for m in self.messages[i + 1 :]
+                end = i + 1
+                while end < len(self.messages) and self.messages[end].role == "tool":
+                    end += 1
+                ids = {m.tool_call_id for m in self.messages[i + 1 : end]}
+                stubs = [
+                    Message(
+                        role="tool",
+                        content="[Tool result unavailable in this context; inspect saved artifacts before repeating a mutation]",
+                        tool_call_id=tc.id,
+                        name=tc.name,
                     )
-                    if not has_result:
-                        stub = Message(
-                            role="tool",
-                            content="[Tool not executed — conversation was compacted]",
-                            tool_call_id=tc.id,
-                            name=tc.name,
-                        )
-                        self.messages.append(stub)
-            i += 1
+                    for tc in msg.tool_calls
+                    if tc.id not in ids
+                ]
+                self.messages[end:end] = stubs
+                i = end + len(stubs)
+            else:
+                i += 1
 
     async def compact(self, llm_call) -> str | None:
         """Structured 4-phase context compression.
@@ -203,22 +220,13 @@ class ContextManager:
         Phase 3: Generate structured summary (research-adapted template)
         Phase 4: Assemble compressed messages
         """
-        if len(self.messages) <= self.config.untouched_messages + 3:
-            return None
-
-        # Phase 1: Prune old tool outputs
         tail_boundary = self._find_tail_boundary()
-        pruned = self._prune_old_tool_outputs(tail_boundary - self.config.untouched_messages)
-
-        # Check if pruning alone was enough
-        if not self.needs_compaction() and pruned > 0:
-            return f"Pruned {pruned} old tool outputs (no summary needed)."
-
-        # Phase 2: Determine boundaries
-        head_count = min(self.config.untouched_messages, len(self.messages))
-        middle = self.messages[head_count:tail_boundary]
-        if not middle:
+        if tail_boundary == 0:
             return None
+        self._prune_old_tool_outputs(len(self.messages) - tail_boundary)
+        if not self.needs_compaction():
+            return "Pruned old tool outputs (no summary needed)."
+        middle = self.messages[:tail_boundary]
 
         # Phase 3: Generate structured summary
         summary_prompt = _build_research_summary_prompt(self._previous_summary)
@@ -248,19 +256,14 @@ class ContextManager:
         # Store for iterative re-compression
         self._previous_summary = summary
 
-        # Phase 4: Assemble compressed messages
-        # Add compaction note to first message on first compression
-        head = self.messages[:head_count]
+        # Keep a complete tool-call group in the tail; historical tool calls live
+        # only in the summary. Never put orphan tool results after a summary.
         tail = self.messages[tail_boundary:]
-
-        self.messages = (
-            head + [Message(role="system", content=f"## Conversation Summary\n\n{summary}")] + tail
-        )
+        self.messages = [
+            Message(role="system", content=f"## Conversation Summary\n\n{summary}")
+        ] + tail
         self._patch_dangling_tool_calls()
-
-        # Recalculate token count
-        self.running_token_count = sum(estimate_tokens(m.content or "") for m in self.messages)
-        self.running_token_count += estimate_tokens(self.system_prompt)
+        self.refresh_tokens()
         return summary
 
     def clear(self) -> None:
@@ -299,3 +302,59 @@ def _build_research_summary_prompt(previous_summary: str = "") -> str:
             f"{previous_summary}"
         )
     return base
+
+
+def _message_tokens(msg: Message) -> int:
+    tokens = estimate_tokens(msg.content or "") + 4
+    if msg.tool_calls:
+        tokens += estimate_tokens(
+            json.dumps([{"name": tc.name, "arguments": tc.arguments} for tc in msg.tool_calls])
+        )
+    return tokens
+
+
+def restore_history(messages) -> list[dict]:
+    """Restore tool protocol; legacy results become quoted context, not orphan tool messages."""
+    restored = []
+    pending = set()
+    for msg in messages:
+        meta = msg.meta or {}
+        if msg.role != "tool" and pending:
+            restored.extend(
+                {
+                    "role": "tool",
+                    "content": "[Result unavailable in restored context; inspect saved artifacts before repeating a mutation]",
+                    "tool_call_id": call_id,
+                }
+                for call_id in sorted(pending)
+            )
+            pending.clear()
+        entry = {"role": msg.role, "content": msg.content}
+        calls = meta.get("tool_calls")
+        if msg.role == "assistant" and calls:
+            entry["tool_calls"] = calls
+            pending.update(tc["id"] for tc in calls)
+        if msg.role == "tool":
+            call_id = meta.get("tool_call_id")
+            if call_id in pending:
+                entry.update(tool_call_id=call_id, name=meta.get("tool", ""))
+                pending.discard(call_id)
+            else:
+                entry = {
+                    "role": "user",
+                    "content": f"[Saved tool output: {meta.get('tool', 'unknown')}]\n{msg.content}",
+                }
+        restored.append(entry)
+    return restored
+
+
+def truncate_text(text: str, tokens: int) -> str:
+    """Return a Unicode-safe prefix bounded by the available tokenizer estimate."""
+    low, high = 0, len(text)
+    while low < high:
+        mid = (low + high + 1) // 2
+        if estimate_tokens(text[:mid]) <= tokens:
+            low = mid
+        else:
+            high = mid - 1
+    return text[:low]

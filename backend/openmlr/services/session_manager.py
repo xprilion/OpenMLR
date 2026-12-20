@@ -4,13 +4,14 @@ import asyncio
 import logging
 import os
 import re
+from dataclasses import replace
 
 from ..agent.llm import LLMProvider
 from ..agent.loop import run_agent_turn
 from ..agent.prompts import build_system_prompt
 from ..agent.session import Session
 from ..agent.types import AgentEvent
-from ..config import AgentConfig
+from ..config import AgentConfig, apply_user_settings
 from ..sandbox.manager import SandboxManager
 from ..tools.mcp import MCPManager
 from ..tools.registry import ToolRouter, create_tool_router
@@ -115,39 +116,20 @@ class SessionManager:
         """Get existing session or create a new one with system prompt."""
         existing = self.sessions.get(conversation_id)
         if existing:
+            if user_id and db:
+                from ..db import operations as ops
+
+                apply_user_settings(
+                    existing.session.config, await ops.get_all_settings(db, user_id)
+                )
             return existing
 
-        config = AgentConfig(
-            model_name=model or self.default_config.model_name,
-            max_iterations=self.default_config.max_iterations,
-            stream=self.default_config.stream,
-            yolo_mode=self.default_config.yolo_mode,
-            compact_threshold_ratio=self.default_config.compact_threshold_ratio,
-            untouched_messages=self.default_config.untouched_messages,
-            default_max_tokens=self.default_config.default_max_tokens,
-            research_model=self.default_config.research_model,
-            title_model=self.default_config.title_model,
-        )
-
-        session = Session(config=config, conversation_id=conversation_id)
-
-        # Import here (not at module level) to avoid circular imports
+        config = replace(self.default_config, model_name=model or self.default_config.model_name)
         from ..db import operations as ops
 
-        # Load custom providers from user settings
         if user_id and db:
-            try:
-                from ..routes.settings import _get_custom_providers
-
-                user_settings = await ops.get_all_settings(db, user_id, category="providers")
-                provider_settings = user_settings.get("providers", {})
-                custom_providers = _get_custom_providers(provider_settings)
-                # Filter to only fully configured custom providers
-                config.custom_providers = [
-                    cp for cp in custom_providers if cp.get("api_key") and cp.get("api_base")
-                ]
-            except Exception as e:
-                log.warning(f"Session {conversation_id}: failed to load custom providers - {e}")
+            apply_user_settings(config, await ops.get_all_settings(db, user_id))
+        session = Session(config=config, conversation_id=conversation_id)
 
         # Determine effective compute node
         effective_node = None
@@ -197,6 +179,7 @@ class SessionManager:
 
         # Activate workspace tools (knowledge graph, notes, persistence)
         # and local tools (read/write/edit/bash target the project directory)
+        session.workspace_path = project_workspace_path
         if project_workspace_path:
             from ..tools.local import set_project_workspace
             from ..tools.workspace_tools import set_workspace_context
@@ -351,7 +334,11 @@ class SessionManager:
 
         # Build and set system prompt (after MCP tools are registered)
         session.context_manager.system_prompt = build_system_prompt(
-            tool_specs=tool_router.get_raw_specs(),
+            tool_specs=[
+                tool_router.get_tool(t["function"]["name"])
+                for t in tool_router.get_tool_specs_for_llm()
+            ],
+            config=config,
             mode=mode,
             username=username,
             compute_env=compute_env,
@@ -374,6 +361,9 @@ class SessionManager:
         if existing_messages:
             for msg in existing_messages:
                 session.context_manager.add_message(msg)
+
+        session.context_manager._patch_dangling_tool_calls()
+        session.context_manager.refresh_tokens()
 
         active = ActiveSession(
             session=session,

@@ -15,6 +15,7 @@ import {
   BookOpen,
 } from 'lucide-react';
 import { api } from '../api';
+import { isPreviewFile } from '../utils/fileHelpers';
 import type { FileNode } from '../types';
 
 interface Props {
@@ -28,8 +29,6 @@ interface TreeNode extends FileNode {
   loading?: boolean;
   expanded?: boolean;
 }
-
-const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.svg', '.webp', '.bmp', '.ico']);
 
 const FILE_ICONS: Record<string, React.ReactNode> = {
   '.py': <FileCode size={14} className="text-blue-400" />,
@@ -242,9 +241,8 @@ export function FileTree({ projectUuid, refreshKey, onFileSelect }: Props) {
   }, [loadDirectory]);
 
   const handleSelect = useCallback(async (path: string) => {
-    const ext = '.' + (path.split('.').pop()?.toLowerCase() || '');
-    if (IMAGE_EXTS.has(ext)) {
-      // For image files, pass through with empty content — the parent handles the URL
+    if (isPreviewFile(path)) {
+      // For image/PDF files, pass through with empty content — the parent handles the URL
       onFileSelect?.(path, '');
       return;
     }

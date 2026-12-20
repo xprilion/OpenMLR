@@ -3,8 +3,10 @@
 import asyncio
 import json
 from collections.abc import AsyncGenerator
+from dataclasses import replace
+from uuid import uuid4
 
-from ..config import AgentConfig
+from ..config import AgentConfig, get_context_window
 from .llm_utils import (
     find_custom_provider,
     get_api_key,
@@ -93,10 +95,12 @@ class LLMProvider:
         ]
         title_messages.append({"role": "user", "content": title_prompt})
 
-        title_config = AgentConfig(
-            model_name=config.title_model,
+        title_config = replace(
+            config,
+            model_name=config.title_model or config.model_name,
             stream=False,
             max_iterations=1,
+            max_output_tokens=128,
         )
         try:
             result = await LLMProvider.generate(title_messages, title_config)
@@ -154,18 +158,21 @@ class LLMProvider:
         tools: list[dict] | None = None,
     ) -> AsyncGenerator[str | ToolCall | ThinkingChunk | dict, None]:
         last_error = None
+        emitted = False
         for attempt in range(3):
             try:
                 if LLMProvider._uses_anthropic_format(config.model_name, config.custom_providers):
                     async for chunk in LLMProvider._stream_anthropic(messages, config, tools):
+                        emitted = True
                         yield chunk
                 else:
                     async for chunk in LLMProvider._stream_openai(messages, config, tools):
+                        emitted = True
                         yield chunk
                 return
             except Exception as e:
                 last_error = e
-                if attempt < 2 and LLMProvider._is_retryable(e):
+                if not emitted and attempt < 2 and LLMProvider._is_retryable(e):
                     await asyncio.sleep(2 ** (attempt + 1))
                     continue
                 raise
@@ -209,6 +216,18 @@ class LLMProvider:
         return result
 
     @staticmethod
+    def _output_budget(messages: list[dict], config: AgentConfig, tools: list[dict] | None) -> int:
+        from .context import estimate_tokens
+
+        used = estimate_tokens(json.dumps(messages)) + estimate_tokens(json.dumps(tools or []))
+        remaining = get_context_window(config) - used - 128
+        if remaining < 128:
+            raise ValueError(
+                "Request exceeds the model context window; shorten context or increase the configured server limit."
+            )
+        return min(config.max_output_tokens, get_context_window(config) // 4, remaining)
+
+    @staticmethod
     async def _call_openai(
         messages: list[dict],
         config: AgentConfig,
@@ -217,7 +236,11 @@ class LLMProvider:
         client = LLMProvider._openai_client(config)
         model = LLMProvider._normalize_model(config.model_name, config.custom_providers)
 
-        params = {"model": model, "messages": messages, "max_tokens": 4096}
+        params = {
+            "model": model,
+            "messages": messages,
+            "max_tokens": LLMProvider._output_budget(messages, config, tools),
+        }
         openai_tools = LLMProvider._openai_tool_param(tools)
         if openai_tools:
             params["tools"] = openai_tools
@@ -230,9 +253,13 @@ class LLMProvider:
             for tc in choice.message.tool_calls:
                 try:
                     args = json.loads(tc.function.arguments)
-                except (json.JSONDecodeError, AttributeError):
-                    args = {}
-                tool_calls.append(ToolCall(id=tc.id, name=tc.function.name, arguments=args))
+                except (json.JSONDecodeError, AttributeError) as exc:
+                    raise ValueError(
+                        f"Invalid arguments for tool {tc.function.name}; no tool was executed"
+                    ) from exc
+                if not isinstance(args, dict):
+                    raise ValueError(f"Tool {tc.function.name} arguments must be a JSON object")
+                tool_calls.append(ToolCall(id=tc.id or f"call_{uuid4().hex}", name=tc.function.name, arguments=args))
 
         usage = None
         if response.usage:
@@ -261,7 +288,7 @@ class LLMProvider:
         params = {
             "model": model,
             "messages": messages,
-            "max_tokens": 4096,
+            "max_tokens": LLMProvider._output_budget(messages, config, tools),
             "stream": True,
             "stream_options": {"include_usage": True},
         }
@@ -289,6 +316,10 @@ class LLMProvider:
             if not chunk.choices:
                 continue
 
+            if chunk.choices[0].finish_reason:
+                yield {"event": "finish", "reason": chunk.choices[0].finish_reason}
+                if chunk.choices[0].finish_reason == "length":
+                    return
             delta = chunk.choices[0].delta
             if delta is None:
                 continue
@@ -313,7 +344,7 @@ class LLMProvider:
                     if tc_delta.id:
                         buf["id"] = tc_delta.id
                     if tc_delta.function:
-                        if tc_delta.function.name:
+                        if tc_delta.function.name and tc_delta.function.name != buf["name"]:
                             buf["name"] += tc_delta.function.name
                         if tc_delta.function.arguments:
                             buf["arguments"] += tc_delta.function.arguments
@@ -323,9 +354,13 @@ class LLMProvider:
             buf = tool_call_buffers[_idx]
             try:
                 args = json.loads(buf["arguments"]) if buf["arguments"] else {}
-            except json.JSONDecodeError:
-                args = {}
-            yield ToolCall(id=buf["id"], name=buf["name"], arguments=args)
+            except json.JSONDecodeError as exc:
+                raise ValueError(
+                    f"Invalid arguments for tool {buf['name']}; no tool was executed"
+                ) from exc
+            if not isinstance(args, dict):
+                raise ValueError(f"Tool {buf['name']} arguments must be a JSON object")
+            yield ToolCall(id=buf["id"] or f"call_{uuid4().hex}", name=buf["name"], arguments=args)
 
     # ── Anthropic ─────────────────────────────────────────
 
@@ -353,26 +388,31 @@ class LLMProvider:
     @staticmethod
     def _merge_consecutive_user_messages(chat: list[dict]) -> list[dict]:
         from .llm_anthropic import merge_consecutive_user_messages
+
         return merge_consecutive_user_messages(chat)
 
     @staticmethod
     def _convert_assistant_msg(m: dict) -> dict:
         from .llm_anthropic import convert_assistant_msg
+
         return convert_assistant_msg(m)
 
     @staticmethod
     def _append_tool_result(chat: list[dict], m: dict) -> None:
         from .llm_anthropic import append_tool_result
+
         append_tool_result(chat, m)
 
     @staticmethod
     def _to_anthropic_messages(messages: list[dict]) -> tuple[str, list[dict]]:
         from .llm_anthropic import to_anthropic_messages
+
         return to_anthropic_messages(messages)
 
     @staticmethod
     def _anthropic_client(config: AgentConfig):
         from .llm_anthropic import anthropic_client
+
         cp = LLMProvider._find_custom_provider(config.model_name, config.custom_providers)
         return anthropic_client(config, cp)
 
@@ -385,6 +425,7 @@ class LLMProvider:
         model_name: str,
     ) -> dict:
         from .llm_anthropic import build_anthropic_params
+
         return build_anthropic_params(
             model,
             chat_msgs,
@@ -401,6 +442,7 @@ class LLMProvider:
         tools: list[dict] | None,
     ) -> LLMResult:
         from .llm_anthropic import call_anthropic
+
         cp = LLMProvider._find_custom_provider(config.model_name, config.custom_providers)
         return await call_anthropic(
             messages,
@@ -418,6 +460,7 @@ class LLMProvider:
         tools: list[dict] | None,
     ) -> AsyncGenerator[str | ToolCall | ThinkingChunk | dict, None]:
         from .llm_anthropic import stream_anthropic
+
         cp = LLMProvider._find_custom_provider(config.model_name, config.custom_providers)
         async for item in stream_anthropic(
             messages,

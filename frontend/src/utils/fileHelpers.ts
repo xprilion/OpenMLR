@@ -5,6 +5,10 @@ export function isImageFile(path: string): boolean {
   return IMAGE_EXTENSIONS.has(ext);
 }
 
+export function isPreviewFile(path: string): boolean {
+  return isImageFile(path) || path.toLowerCase().endsWith('.pdf');
+}
+
 /** Map file extensions to Monaco language IDs. */
 export function detectLanguage(path: string): string {
   const ext = path.split('.').pop()?.toLowerCase() || '';

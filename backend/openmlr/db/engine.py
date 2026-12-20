@@ -9,7 +9,7 @@ from contextvars import ContextVar
 from typing import Any
 
 from dotenv import load_dotenv
-from sqlalchemy import text
+from sqlalchemy import event, text
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -23,8 +23,13 @@ log = logging.getLogger(__name__)
 
 DATABASE_URL = os.environ.get(
     "DATABASE_URL",
-    "postgresql+asyncpg://postgres:postgres@localhost:5432/openmlr",
+    "sqlite+aiosqlite:///./data/openmlr.db",
 )
+
+if DATABASE_URL == "sqlite+aiosqlite:///./data/openmlr.db":
+    from pathlib import Path
+
+    Path("data").mkdir(exist_ok=True)
 
 # Ensure the URL uses the asyncpg driver for PostgreSQL and clean sslmode query param
 from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
@@ -58,11 +63,21 @@ def create_database_engine(
     engine_echo = DEFAULT_ECHO if echo is None else echo
 
     if is_sqlite:
-        return create_async_engine(
+        sqlite_engine = create_async_engine(
             db_url,
             echo=engine_echo,
             query_cache_size=DEFAULT_STATEMENT_CACHE_SIZE,
         )
+
+        @event.listens_for(sqlite_engine.sync_engine, "connect")
+        def configure_sqlite(connection, _record):
+            cursor = connection.cursor()
+            cursor.execute("PRAGMA foreign_keys=ON")
+            cursor.execute("PRAGMA busy_timeout=10000")
+            cursor.execute("PRAGMA journal_mode=WAL")
+            cursor.close()
+
+        return sqlite_engine
 
     # High-concurrency pooling for PostgreSQL / asyncpg
     p_size = (pool_size or 5) if is_worker else (pool_size or DEFAULT_POOL_SIZE)
@@ -81,14 +96,16 @@ def create_database_engine(
             elif ssl_val and ssl_val.lower() in ("disable", "false", "0"):
                 connect_args["ssl"] = False
             new_query = urlencode({k: v[0] for k, v in params.items()})
-            db_url = urlunparse((
-                parsed.scheme,
-                parsed.netloc,
-                parsed.path,
-                parsed.params,
-                new_query,
-                parsed.fragment,
-            ))
+            db_url = urlunparse(
+                (
+                    parsed.scheme,
+                    parsed.netloc,
+                    parsed.path,
+                    parsed.params,
+                    new_query,
+                    parsed.fragment,
+                )
+            )
 
     return create_async_engine(
         db_url,

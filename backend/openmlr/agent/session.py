@@ -21,6 +21,7 @@ class Session:
 
     # Conversation reference (for database operations in tools)
     conversation_id: int | None = None
+    workspace_path: str | None = None
 
     # Cancellation
     _cancelled: asyncio.Event = field(default_factory=asyncio.Event)

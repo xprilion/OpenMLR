@@ -109,7 +109,7 @@ export function ProvidersSettings() {
       for (const p of providers) {
         const val = keyInputs[p.id];
         if (val && val.trim()) {
-          await api.updateSetting('providers', `${p.id}_api_key`, val.trim());
+          await api.updateSetting('providers', p.key_env.toLowerCase(), val.trim());
         }
       }
       const data = await api.getProviders();
@@ -235,9 +235,10 @@ export function ProvidersSettings() {
       </div>
       {!p.is_custom ? (
         <input
-          type="password"
+          type={p.key_env.endsWith("API_BASE") ? "url" : "password"}
+          aria-label={p.key_env.endsWith("API_BASE") ? `${p.name} server URL` : `${p.name} API key`}
           className="w-48 bg-surface border border-border rounded-md px-3 py-2 text-sm text-text placeholder-text-dim focus:border-primary focus:outline-none transition-colors shrink-0"
-          placeholder={p.key_env}
+          placeholder={p.default_api_base || (p.id === "ollama" ? "http://localhost:11434/v1" : p.id === "lmstudio" ? "http://localhost:1234/v1" : p.key_env)}
           value={keyInputs[p.id] || ''}
           onChange={(e) =>
             setKeyInputs((prev) => ({ ...prev, [p.id]: e.target.value }))

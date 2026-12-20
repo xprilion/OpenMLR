@@ -52,3 +52,10 @@ tmp/
 temp/
 coverage/
 .pytest_cache/
+
+# Local runtime state
+data/
+.workspaces/
+*.db
+*.db-shm
+*.db-wal

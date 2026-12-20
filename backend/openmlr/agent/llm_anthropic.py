@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 from collections.abc import AsyncGenerator
@@ -45,12 +46,15 @@ def convert_assistant_msg(m: dict[str, Any]) -> dict[str, Any]:
         content_blocks.append({"type": "text", "text": m["content"]})
     for tc in m.get("tool_calls", []):
         func = tc.get("function", tc)
+        args = func.get("arguments", tc.get("arguments", {}))
+        if isinstance(args, str):
+            args = json.loads(args)
         content_blocks.append(
             {
                 "type": "tool_use",
                 "id": tc.get("id", ""),
                 "name": func.get("name", tc.get("name", "")),
-                "input": func.get("arguments", tc.get("arguments", {})),
+                "input": args,
             }
         )
     return {"role": "assistant", "content": content_blocks or m.get("content", "")}
@@ -152,6 +156,7 @@ async def call_anthropic(
         model, chat_msgs, system_prompt, tools, config.model_name, tool_fn
     )
 
+    _limit_output(params, messages, config, tools)
     response = await client.messages.create(**params)
 
     content_parts = []
@@ -200,6 +205,7 @@ async def stream_anthropic(
         model, chat_msgs, system_prompt, tools, config.model_name, tool_fn
     )
 
+    _limit_output(params, messages, config, tools)
     async with client.messages.stream(**params) as stream:
         async for event in stream:
             if event.type == "text":
@@ -208,6 +214,9 @@ async def stream_anthropic(
                 yield ThinkingChunk(text=event.thinking)
 
         final_msg = await stream.get_final_message()
+        yield {"event": "finish", "reason": final_msg.stop_reason or "stop"}
+        if final_msg.stop_reason == "max_tokens":
+            return
         for block in final_msg.content:
             if block.type == "tool_use":
                 yield ToolCall(
@@ -225,3 +234,17 @@ async def stream_anthropic(
                     "total_tokens": final_msg.usage.input_tokens + final_msg.usage.output_tokens,
                 },
             }
+
+
+def _limit_output(params, messages, config, tools):
+    from .llm import LLMProvider
+
+    budget = LLMProvider._output_budget(messages, config, tools)
+    params["max_tokens"] = budget
+    if "thinking" in params:
+        if budget <= 1536:
+            params.pop("thinking")
+        else:
+            params["thinking"]["budget_tokens"] = min(
+                params["thinking"]["budget_tokens"], budget - 512
+            )

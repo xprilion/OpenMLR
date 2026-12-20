@@ -6,7 +6,9 @@ stream: true
 yolo_mode: false
 compact_threshold_ratio: 0.90
 untouched_messages: 5
-default_max_tokens: 200000
+default_max_tokens: 32768
+context_window: 0
+max_output_tokens: 2048
 confirm_sandbox_creation: true
 confirm_destructive_ops: true
 

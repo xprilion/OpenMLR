@@ -1,9 +1,9 @@
 """Hugging Face Hub tools — model search, dataset search, model/dataset cards, file reading."""
 
 import logging
-import os
 
 from ..agent.types import ToolSpec
+from ..provider_context import provider_env
 from .http_utils import RateLimitError, fetch_with_retry
 
 log = logging.getLogger(__name__)
@@ -14,7 +14,7 @@ HF_TRUNCATED_MSG = "Response truncated due to length limits."
 
 
 def _headers() -> dict:
-    token = os.environ.get("HF_TOKEN")
+    token = provider_env("HF_TOKEN")
     h: dict[str, str] = {}
     if token:
         h["Authorization"] = f"Bearer {token}"

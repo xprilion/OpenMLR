@@ -50,26 +50,14 @@ async def update_setting(
     if value is None:
         raise HTTPException(status_code=400, detail="Missing 'value'")
 
+    if category == "agent" and key in ("context_window", "max_output_tokens"):
+        if not isinstance(value, int) or isinstance(value, bool):
+            raise HTTPException(400, "Token limits must be integers")
+        if key == "context_window" and value != 0 and value < 2048:
+            raise HTTPException(400, "Context window must be 0 (auto) or at least 2,048")
+        if key == "max_output_tokens" and not 128 <= value <= 32768:
+            raise HTTPException(400, "Maximum response tokens must be between 128 and 32,768")
     await ops.set_user_setting(db, user.id, category, key, value)
-
-    # For provider keys, also update env vars in-process
-    if category == "providers":
-        env_key_map = {
-            "openai_api_key": "OPENAI_API_KEY",
-            "anthropic_api_key": "ANTHROPIC_API_KEY",
-            "openrouter_api_key": "OPENROUTER_API_KEY",
-            "brave_api_key": "BRAVE_API_KEY",
-            "github_token": "GITHUB_TOKEN",
-            "semantic_scholar_api_key": "SEMANTIC_SCHOLAR_API_KEY",
-            "openalex_api_key": "OPENALEX_API_KEY",
-            "paperclip_api_key": "PAPERCLIP_API_KEY",
-            "modal_token_id": "MODAL_TOKEN_ID",
-            "modal_token_secret": "MODAL_TOKEN_SECRET",
-            "hf_token": "HF_TOKEN",
-        }
-        env_key = env_key_map.get(key)
-        if env_key and isinstance(value, str):
-            os.environ[env_key] = value
 
     return {"ok": True}
 
@@ -98,17 +86,6 @@ async def delete_setting(
             # If the user's selected model uses the deleted provider, clear it
             if current_model and deleted_provider in current_model:
                 await ops.set_user_setting(db, user.id, "agent", "default_model", "")
-                # Also clear from env
-                env_key_map = {
-                    "openai_api_key": "OPENAI_API_KEY",
-                    "anthropic_api_key": "ANTHROPIC_API_KEY",
-                    "openrouter_api_key": "OPENROUTER_API_KEY",
-                    "opencode_go_api_key": "OPENCODE_GO_API_KEY",
-                }
-                env_key = env_key_map.get(key)
-                if env_key and env_key in os.environ:
-                    del os.environ[env_key]
-
     return {"ok": True}
 
 
@@ -289,7 +266,7 @@ async def list_providers(
                 "id": cp.get("id", ""),
                 "name": cp.get("name", cp.get("id", "")),
                 "key_env": f"{cp.get('id', '').upper()}_API_KEY",
-                "configured": bool(cp.get("api_key") and cp.get("api_base")),
+                "configured": bool(cp.get("api_base")),
                 "categories": ["models"],
                 "docs_url": cp.get("api_base", ""),
                 "is_custom": True,
@@ -298,6 +275,12 @@ async def list_providers(
             }
         )
 
+    local_host = "host.docker.internal" if os.path.exists("/.dockerenv") else "localhost"
+    for item in providers:
+        if item["id"] in ("ollama", "lmstudio"):
+            port = 11434 if item["id"] == "ollama" else 1234
+            item["default_api_base"] = f"http://{local_host}:{port}/v1"
+    providers.sort(key=lambda item: item["id"] not in ("ollama", "lmstudio"))
     return {"providers": providers}
 
 
@@ -335,11 +318,21 @@ async def get_status(
     if not has_any_provider:
         user_providers = await ops.get_all_settings(db, user.id, category="providers")
         prov = user_providers.get("providers", {})
-        has_any_provider = any(v for v in prov.values() if v)
+        has_any_provider = any(
+            prov.get(key)
+            for key in (
+                "openai_api_key",
+                "anthropic_api_key",
+                "openrouter_api_key",
+                "opencode_go_api_key",
+                "ollama_api_base",
+                "lmstudio_api_base",
+            )
+        )
         # Also check custom providers
         if not has_any_provider:
             custom = _get_custom_providers(prov)
-            has_any_provider = any(bool(cp.get("api_key") and cp.get("api_base")) for cp in custom)
+            has_any_provider = any(bool(cp.get("api_base")) for cp in custom)
 
     return {
         "model": effective_model,
@@ -541,14 +534,14 @@ async def list_models(
     # Add custom providers
     custom_providers = _get_custom_providers(provider_settings)
     for cp in custom_providers:
-        if cp.get("api_key") and cp.get("api_base"):
+        if cp.get("api_base"):
             configured_providers.add(cp.get("id", ""))
 
     # If a specific provider is requested, only use that one
     target_providers = {provider} if provider else configured_providers
 
     # Fetch from models.dev
-    all_models = await _fetch_models_dev()
+    all_models = [] if target_providers <= {"ollama", "lmstudio"} else await _fetch_models_dev()
 
     # Filter to target providers
     models = [m for m in all_models if m.get("provider") in target_providers]
@@ -582,45 +575,38 @@ async def list_models(
                 ] in configured_providers:
                     models.append(m)
 
-    # Add local model placeholders if configured
-    if "ollama" in configured_providers and (not provider or provider == "ollama"):
-        ollama_model = os.environ.get("OLLAMA_MODEL", "llama3.1")
-        if not any(m["id"] == f"ollama/{ollama_model}" for m in models):
-            models.append(
-                {
-                    "id": f"ollama/{ollama_model}",
-                    "name": f"Ollama: {ollama_model}",
-                    "provider": "ollama",
-                    "release_date": "",
-                }
-            )
-        for m in [
-            "llama3.1",
-            "llama3.2",
-            "qwen2.5-coder",
-            "codellama",
-            "deepseek-coder-v2",
-            "mistral",
-        ]:
-            if not any(x["id"] == f"ollama/{m}" for x in models):
-                models.append(
-                    {
-                        "id": f"ollama/{m}",
-                        "name": f"Ollama: {m}",
-                        "provider": "ollama",
-                        "release_date": "",
-                    }
-                )
-
-    if "lmstudio" in configured_providers and (not provider or provider == "lmstudio"):
-        if not any(m["id"] == "lmstudio/default" for m in models):
-            models.append(
-                {
-                    "id": "lmstudio/default",
-                    "name": "LM Studio (default)",
-                    "provider": "lmstudio",
-                    "release_date": "",
-                }
+    # Query models actually installed/loaded on the local server.
+    model_errors = []
+    for pid, base in (
+        ("ollama", "http://localhost:11434/v1"),
+        ("lmstudio", "http://localhost:1234/v1"),
+    ):
+        if pid not in configured_providers or (provider and provider != pid):
+            continue
+        models = [m for m in models if m.get("provider") != pid]
+        url = (
+            provider_settings.get(f"{pid}_api_base")
+            or os.environ.get(f"{pid.upper()}_API_BASE")
+            or base
+        )
+        try:
+            async with httpx.AsyncClient(timeout=5.0) as local_client:
+                response = await local_client.get(url.rstrip("/") + "/models")
+                response.raise_for_status()
+            for model in response.json().get("data", []):
+                model_id = model.get("id")
+                if model_id:
+                    models.append(
+                        {
+                            "id": f"{pid}/{model_id}",
+                            "name": model_id,
+                            "provider": pid,
+                            "release_date": "",
+                        }
+                    )
+        except Exception:
+            model_errors.append(
+                f"Could not list {pid} models. Check the server URL and that a model is loaded. In Docker, use host.docker.internal to reach your host."
             )
 
     # Add custom provider cached models
@@ -680,6 +666,7 @@ async def list_models(
 
     return {
         "models": models,
+        "errors": model_errors,
         "recent_models": recent_models[:5],
     }
 
@@ -712,8 +699,8 @@ async def fetch_custom_provider_models(
     api_base = cp.get("api_base", "").rstrip("/")
     api_key = cp.get("api_key", "")
 
-    if not api_base or not api_key:
-        raise HTTPException(status_code=400, detail="Provider missing api_base or api_key")
+    if not api_base:
+        raise HTTPException(status_code=400, detail="Provider missing api_base")
 
     fetched_models = []
 
@@ -721,7 +708,7 @@ async def fetch_custom_provider_models(
         # OpenAI-compatible /models endpoint
         try:
             async with httpx.AsyncClient() as client:
-                headers = {"Authorization": f"Bearer {api_key}"}
+                headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
                 resp = await client.get(f"{api_base}/models", headers=headers, timeout=15)
                 if resp.status_code == 200:
                     data = resp.json()
@@ -768,7 +755,7 @@ async def save_config(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """Save API keys — both to user settings and to process env."""
+    """Legacy key names are saved as user settings, never process-wide secrets."""
     # Whitelist of allowed environment variables to set
     ALLOWED_ENV_KEYS = {
         "OPENAI_API_KEY",
@@ -783,6 +770,8 @@ async def save_config(
         "MODAL_TOKEN_ID",
         "MODAL_TOKEN_SECRET",
         "HF_TOKEN",
+        "OLLAMA_API_BASE",
+        "LMSTUDIO_API_BASE",
     }
 
     body = await request.json()
@@ -791,9 +780,6 @@ async def save_config(
         if isinstance(value, str) and value:
             # Only allow setting whitelisted environment variables
             if key in ALLOWED_ENV_KEYS:
-                os.environ[key] = value
-            # Save as user setting regardless (stored in DB, not env)
-            setting_key = key.lower()
-            await ops.set_user_setting(db, user.id, "providers", setting_key, value)
+                await ops.set_user_setting(db, user.id, "providers", key.lower(), value)
 
     return {"ok": True}

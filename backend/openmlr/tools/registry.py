@@ -1,6 +1,7 @@
 """ToolRouter — registers, dispatches, and manages all agent tools."""
 
 import inspect
+import json
 import logging
 
 from ..agent.types import ToolSpec
@@ -15,6 +16,7 @@ MODE_TOOL_RESTRICTIONS = {
         # Tool names here must EXACTLY match the registered ToolSpec.name values.
         "allowed": {
             "ask_user",
+            "tool_catalog",
             "plan_tool",
             # Read-only local filesystem access for gathering context
             "read",
@@ -100,8 +102,10 @@ _PLAN_RESEARCH_LIMIT = 5  # warn after this many research calls in plan mode
 class ToolRouter:
     """Central tool registry and dispatcher."""
 
-    def __init__(self):
+    def __init__(self, compact: bool = False):
         self.tools: dict[str, ToolSpec] = {}
+        self.compact = compact
+        self._active_tools = {"tool_catalog", "plan_tool", "read", "papers", "writing", "ask_user"}
         self._blocklist: set[str] = set()
         self._mcp_clients: dict[str, object] = {}  # tool_name -> MCP client
         self._mcp_tool_modes: dict[str, list[str]] = {}  # tool_name -> allowed modes
@@ -251,6 +255,8 @@ class ToolRouter:
         """
         specs = []
         for tool in self.tools.values():
+            if self.compact and tool.name not in self._active_tools:
+                continue
             # Check if tool is allowed in current mode
             if filter_by_mode:
                 allowed, _ = self.is_tool_allowed(tool.name)
@@ -262,12 +268,56 @@ class ToolRouter:
                     "type": "function",
                     "function": {
                         "name": tool.name,
-                        "description": tool.description,
-                        "parameters": tool.parameters,
+                        "description": tool.description.split("\n")[0]
+                        if self.compact
+                        else tool.description,
+                        "parameters": _compact_schema(tool.parameters)
+                        if self.compact
+                        else tool.parameters,
                     },
                 }
             )
         return specs
+
+    async def discover_tools(
+        self, query: str = "", names: list[str] | None = None
+    ) -> tuple[str, bool]:
+        if names:
+            if len(names) > 6:
+                return "Load at most 6 tools at a time.", False
+            invalid = [n for n in names if n not in self.tools or not self.is_tool_allowed(n)[0]]
+            if invalid:
+                return f"Unknown or unavailable in this mode: {', '.join(invalid)}", False
+            # Replace previous optional tools to keep the catalog bounded.
+            self._active_tools = {
+                "tool_catalog",
+                "plan_tool",
+                "read",
+                "papers",
+                "writing",
+                "ask_user",
+                *names,
+            }
+            return json.dumps(
+                [{"name": n, "description": self.tools[n].description} for n in names]
+            ), True
+        terms = query.lower().split()
+        matches = [
+            t
+            for t in self.tools.values()
+            if self.is_tool_allowed(t.name)[0]
+            and all(term in f"{t.name} {t.description}".lower() for term in terms)
+        ]
+        return json.dumps(
+            {
+                "tools": [
+                    {"name": t.name, "description": t.description.split("\n")[0][:200]}
+                    for t in matches[:20]
+                ],
+                "total": len(matches),
+                "next": "Call tool_catalog with names to load their schemas.",
+            }
+        ), True
 
     def get_raw_specs(self) -> list[ToolSpec]:
         """Return raw ToolSpec list."""
@@ -431,7 +481,7 @@ def _convert_mcp_content(result) -> str:
 
 def create_tool_router(sandbox_manager=None) -> ToolRouter:
     """Create a ToolRouter with all built-in tools registered."""
-    router = ToolRouter()
+    router = ToolRouter(compact=True)
 
     # Import and register all built-in tools
     from .ablation import create_ablation_tool
@@ -484,6 +534,37 @@ def create_tool_router(sandbox_manager=None) -> ToolRouter:
 
     if sandbox_manager:
         from .sandbox_tools import create_sandbox_tools
+
         router.register_many(create_sandbox_tools(sandbox_manager))
 
+    router.register(
+        ToolSpec(
+            name="tool_catalog",
+            description="Find and load specialized tools or connected sources for the next step.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Search names and descriptions, e.g. GitHub, compute, figures.",
+                    },
+                    "names": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Exact tool names to load (up to 6).",
+                    },
+                },
+            },
+            handler=router.discover_tools,
+        )
+    )
     return router
+
+
+def _compact_schema(value):
+    """Keep constraints and parameter names; omit redundant prose from wire schemas."""
+    if isinstance(value, dict):
+        return {k: _compact_schema(v) for k, v in value.items() if k != "description"}
+    if isinstance(value, list):
+        return [_compact_schema(v) for v in value]
+    return value

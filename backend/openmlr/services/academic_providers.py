@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import logging
-import os
 import sys
 from typing import Any
 
+from ..provider_context import provider_env
 from ..tools.http_utils import RateLimitError
 from ..tools.http_utils import fetch_with_retry as _default_fetch
 
@@ -18,7 +18,7 @@ CROSSREF_API = "https://api.crossref.org"
 PWC_API = "https://paperswithcode.com/api/v1"
 PAPERCLIP_API = "https://paperclip.gxl.ai"
 
-MAILTO = os.environ.get("OPENALEX_EMAIL", "openmlr@example.com")
+MAILTO = provider_env("OPENALEX_EMAIL", "openmlr@example.com")
 _PAPERCLIP_RATE_LIMIT_MSG = "Paperclip rate limit reached. Try again later."
 
 
@@ -32,7 +32,7 @@ def _get_active_fetch():
 
 def get_openalex_params(extra: dict[str, Any] | None = None) -> dict[str, Any]:
     """Get OpenAlex params - uses API key if available, otherwise polite pool."""
-    api_key = os.environ.get("OPENALEX_API_KEY")
+    api_key = provider_env("OPENALEX_API_KEY")
     p: dict[str, Any] = {}
     if api_key:
         p["api_key"] = api_key
@@ -46,7 +46,7 @@ def get_openalex_params(extra: dict[str, Any] | None = None) -> dict[str, Any]:
 def get_semantic_scholar_headers() -> dict[str, str]:
     """Get Semantic Scholar headers with API key if available."""
     headers = {}
-    api_key = os.environ.get("SEMANTIC_SCHOLAR_API_KEY")
+    api_key = provider_env("SEMANTIC_SCHOLAR_API_KEY")
     if api_key:
         headers["x-api-key"] = api_key
     return headers
@@ -54,7 +54,7 @@ def get_semantic_scholar_headers() -> dict[str, str]:
 
 def get_paperclip_headers() -> dict[str, str] | None:
     """Get Paperclip auth headers. Returns None if not configured."""
-    api_key = os.environ.get("PAPERCLIP_API_KEY")
+    api_key = provider_env("PAPERCLIP_API_KEY")
     if not api_key:
         return None
     return {

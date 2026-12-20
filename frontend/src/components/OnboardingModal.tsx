@@ -8,6 +8,8 @@ interface Provider {
   key_env: string;
   configured: boolean;
   categories?: string[];
+  is_custom?: boolean;
+  default_api_base?: string;
 }
 
 interface ModelInfo {
@@ -25,6 +27,7 @@ export function OnboardingModal({ onComplete }: Props) {
   const [providers, setProviders] = useState<Provider[]>([]);
   const [models, setModels] = useState<ModelInfo[]>([]);
   const [loading, setLoading] = useState(true);
+  const [modelErrors, setModelErrors] = useState<string[]>([]);
   const [keyInputs, setKeyInputs] = useState<Record<string, string>>({});
   const [saving, setSaving] = useState(false);
   const [search, setSearch] = useState('');
@@ -44,6 +47,7 @@ export function OnboardingModal({ onComplete }: Props) {
       const mdls = mData.models || [];
       setProviders(provs);
       setModels(mdls);
+      setModelErrors(mData.errors || []);
       // If any provider is configured AND models are available, skip to model selection
       if (provs.some((p: Provider) => p.configured) && mdls.length > 0) {
         setStep('model');
@@ -59,7 +63,7 @@ export function OnboardingModal({ onComplete }: Props) {
 
   const configuredProviders = providers.filter((p) => p.configured);
   const llmProviders = providers.filter((p) =>
-    p.categories?.includes('models') || ['openai', 'anthropic', 'openrouter', 'opencode-go', 'ollama', 'lmstudio'].includes(p.id)
+    p.is_custom || ['openai', 'anthropic', 'openrouter', 'opencode-go', 'ollama', 'lmstudio'].includes(p.id)
   );
 
   const filteredModels = useMemo(() => {
@@ -87,6 +91,7 @@ export function OnboardingModal({ onComplete }: Props) {
       const [pData, mData] = await Promise.all([api.getProviders(), api.getModels()]);
       setProviders(pData.providers || []);
       setModels(mData.models || []);
+      setModelErrors(mData.errors || []);
       setKeyInputs({});
       if ((mData.models || []).length > 0) {
         setStep('model');
@@ -178,9 +183,10 @@ export function OnboardingModal({ onComplete }: Props) {
                   </div>
                   {!p.configured && (
                     <input
-                      type="password"
+                      type={p.key_env.endsWith("API_BASE") ? "url" : "password"}
+                      aria-label={p.key_env.endsWith("API_BASE") ? `${p.name} server URL` : `${p.name} API key`}
                       className="w-full bg-surface border border-border rounded-md px-3 py-2 text-sm text-text placeholder-text-dim focus:border-primary focus:outline-none"
-                      placeholder={`Paste ${p.key_env}`}
+                      placeholder={p.default_api_base || (p.id === "ollama" ? "http://localhost:11434/v1" : p.id === "lmstudio" ? "http://localhost:1234/v1" : `Paste ${p.key_env}`)}
                       value={keyInputs[p.id] || ''}
                       onChange={(e) => setKeyInputs((prev) => ({ ...prev, [p.id]: e.target.value }))}
                     />
@@ -189,6 +195,7 @@ export function OnboardingModal({ onComplete }: Props) {
               ))}
             </div>
             
+            {modelErrors.map((error) => <p key={error} role="alert" className="text-sm text-error">{error}</p>)}
             <div className="flex gap-3 pt-4">
               <button
                 className="flex-1 py-3 bg-primary text-white rounded-lg font-semibold hover:bg-primary-hover transition-colors disabled:opacity-50 disabled:cursor-not-allowed"

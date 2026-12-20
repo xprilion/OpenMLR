@@ -110,6 +110,12 @@ def extract_latex_citations(tex_content: str) -> set[str]:
     cleaned_tex = "\n".join(cleaned_lines)
 
     citations = set()
+    # Pandoc-style Markdown citations, including [@a; @b] and dotted keys.
+    for group in re.findall(
+        r"\[([^\]\n]*@[A-Za-z0-9_][^\]\n]*)\]",
+        cleaned_tex if r"\documentclass" in tex_content else tex_content,
+    ):
+        citations.update(re.findall(r"@([A-Za-z0-9_:.\-]+)", group))
     for match in CITE_CMD_PATTERN.finditer(cleaned_tex):
         raw_keys = match.group(1)
         for key in raw_keys.split(","):
@@ -289,9 +295,7 @@ def validate_bibtex(
         reqs = REQUIRED_FIELDS.get(etype, [])
         for r in reqs:
             if not entry.get(r):
-                warnings.append(
-                    f"Entry '{k}' (@{etype}) is missing recommended field '{r}'"
-                )
+                warnings.append(f"Entry '{k}' (@{etype}) is missing recommended field '{r}'")
 
         if etype == "book" and not entry.get("author") and not entry.get("editor"):
             warnings.append(f"Book entry '{k}' should have either 'author' or 'editor'")

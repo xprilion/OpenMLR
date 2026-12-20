@@ -68,6 +68,7 @@ export interface Provider {
   is_custom?: boolean;
   sdk_type?: string;
   api_base?: string;
+  default_api_base?: string;
 }
 
 // ── Structured Questions ────────────────────────────────

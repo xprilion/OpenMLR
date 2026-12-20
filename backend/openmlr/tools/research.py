@@ -2,9 +2,12 @@
 
 import json
 import time
+from dataclasses import replace
 
+from ..agent.context import ContextManager
 from ..agent.doom_loop import detect_doom_loop
 from ..agent.llm import LLMProvider
+from ..agent.loop_executor import bound_tool_output
 from ..agent.types import AgentEvent, Message, ToolCall, ToolSpec
 from ..config import AgentConfig
 
@@ -109,20 +112,26 @@ async def _handle_research(
     research_tools = _get_research_tool_specs()
 
     # Use a cheaper model
-    config = AgentConfig(
-        model_name=session.config.research_model if session else "openrouter/openai/gpt-4o-mini",
-        stream=False,
-        max_iterations=MAX_RESEARCH_ITERATIONS,
+    config = (
+        replace(
+            session.config,
+            model_name=session.config.research_model or session.config.model_name,
+            stream=False,
+            max_iterations=MAX_RESEARCH_ITERATIONS,
+        )
+        if session
+        else AgentConfig(
+            model_name="openrouter/openai/gpt-4o-mini",
+            stream=False,
+            max_iterations=MAX_RESEARCH_ITERATIONS,
+        )
     )
 
-    # Independent context
-    messages = [
-        {"role": "system", "content": RESEARCH_SYSTEM_PROMPT},
-        {
-            "role": "user",
-            "content": f"Research the following topic thoroughly:\n\n{query}\n\nFocus: {focus}",
-        },
-    ]
+    context = ContextManager(config=config, system_prompt=RESEARCH_SYSTEM_PROMPT)
+    context.add_message(
+        {"role": "user", "content": f"Research thoroughly: {query}\nFocus: {focus}"}
+    )
+    context.set_tools(research_tools)
 
     # Generate a parent ID for grouping sub-agent events
     parent_tc_id = kwargs.get("tool_call_id", f"research-{int(time.time())}")
@@ -147,7 +156,20 @@ async def _handle_research(
 
     try:
         for iteration in range(MAX_RESEARCH_ITERATIONS):
-            # Make LLM call
+            if session and session.is_cancelled():
+                return "Research interrupted; consult saved findings before continuing.", False
+            if context.needs_compaction():
+
+                async def summarize(msgs, cfg):
+                    return (await LLMProvider.generate(msgs, cfg)).content
+
+                await context.compact(summarize)
+            if context.needs_compaction():
+                return (
+                    "Research context is full. Continue with smaller queries or increase the configured context window.",
+                    False,
+                )
+            messages = context.get_messages()
             result = await LLMProvider.generate(messages, config, research_tools)
 
             # Check for doom loop
@@ -156,7 +178,7 @@ async def _handle_research(
             ]
             doom_msg = detect_doom_loop(doom_messages)
             if doom_msg:
-                messages.append({"role": "system", "content": doom_msg})
+                context.add_message({"role": "system", "content": doom_msg})
                 continue
 
             # No tool calls = research complete
@@ -165,7 +187,7 @@ async def _handle_research(
                 break
 
             # Add assistant message with tool calls
-            messages.append(
+            context.add_message(
                 {
                     "role": "assistant",
                     "content": result.content,
@@ -201,7 +223,9 @@ async def _handle_research(
                     )
 
                 output, success = await _execute_research_tool(tc)
-                messages.append(
+                if session:
+                    output = await bound_tool_output(session, tc, output)
+                context.add_message(
                     {
                         "role": "tool",
                         "content": output[:10000],
@@ -323,6 +347,11 @@ def _get_research_tool_specs() -> list[dict]:
                 }
             )
 
+    from .registry import _compact_schema
+
+    for tool in tools:
+        tool["function"]["description"] = tool["function"]["description"].split("\n")[0]
+        tool["function"]["parameters"] = _compact_schema(tool["function"]["parameters"])
     return tools
 
 

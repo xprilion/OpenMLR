@@ -18,7 +18,10 @@ class AgentConfig:
     yolo_mode: bool = False
     compact_threshold_ratio: float = 0.90
     untouched_messages: int = 5
-    default_max_tokens: int = 200000
+    default_max_tokens: int = 32768
+    context_window: int = 0  # 0 = conservative auto-detection; set to server context size
+    max_output_tokens: int = 2048
+    provider_settings: dict = field(default_factory=dict)
     confirm_sandbox_creation: bool = True
     confirm_destructive_ops: bool = True
     research_model: str = ""
@@ -96,6 +99,8 @@ def load_config(config_path: Path | None = None) -> AgentConfig:
         "OPEN_MLR_MODEL": "model_name",
         "OPEN_MLR_MAX_ITERATIONS": "max_iterations",
         "OPEN_MLR_YOLO": "yolo_mode",
+        "OPEN_MLR_CONTEXT_WINDOW": "context_window",
+        "OPEN_MLR_MAX_OUTPUT_TOKENS": "max_output_tokens",
     }
     for env_key, config_key in env_overrides.items():
         val = os.environ.get(env_key)
@@ -143,9 +148,64 @@ MODEL_MAX_TOKENS = {
 }
 
 
-def get_model_max_tokens(model_name: str) -> int:
+def get_model_max_tokens(model_name: str, default: int = 32768) -> int:
     model_lower = model_name.lower()
-    for key, tokens in MODEL_MAX_TOKENS.items():
+    if model_lower.startswith(("local/", "ollama/", "lmstudio/")):
+        return 4096
+    for key, tokens in sorted(MODEL_MAX_TOKENS.items(), key=lambda item: -len(item[0])):
         if key in model_lower:
             return tokens
-    return 200000
+    return default
+
+
+def get_context_window(config: AgentConfig) -> int:
+    if config.context_window:
+        return config.context_window
+    standard = {"openai", "anthropic", "openrouter", "opencode-go", "ollama", "lmstudio"}
+    if any(
+        cp.get("id") not in standard and config.model_name.startswith(str(cp.get("id")) + "/")
+        for cp in config.custom_providers
+    ):
+        return 4096
+    return get_model_max_tokens(config.model_name, config.default_max_tokens)
+
+
+def apply_user_settings(config: AgentConfig, settings: dict) -> AgentConfig:
+    """Load session-scoped credentials and limits, including in background workers."""
+    providers = settings.get("providers", {})
+    agent = settings.get("agent", {})
+    config.provider_settings = dict(providers)
+    config.custom_providers = [
+        dict(cp) for cp in providers.get("custom_providers", []) if cp.get("api_base")
+    ]
+    for pid, sdk, base in (
+        ("openai", "openai-sdk", "https://api.openai.com/v1"),
+        ("anthropic", "anthropic-sdk", "https://api.anthropic.com"),
+        ("openrouter", "openai-sdk", "https://openrouter.ai/api/v1"),
+        ("opencode-go", "openai-sdk", "https://opencode.ai/zen/go/v1"),
+        ("ollama", "openai-sdk", "http://localhost:11434/v1"),
+        ("lmstudio", "openai-sdk", "http://localhost:1234/v1"),
+    ):
+        prefix = pid.replace("-", "_")
+        key = providers.get(f"{prefix}_api_key")
+        url = providers.get(f"{prefix}_api_base")
+        if key or url:
+            config.custom_providers.append(
+                {
+                    "id": pid,
+                    "sdk_type": sdk,
+                    "api_base": url or base,
+                    "api_key": key or "not-needed",
+                }
+            )
+    for key in ("context_window", "max_output_tokens"):
+        value = agent.get(key)
+        if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+            setattr(config, key, value)
+    if "yolo_mode" in agent:
+        config.yolo_mode = agent["yolo_mode"] is True
+    # Keep helper calls on the selected provider unless explicitly overridden.
+    helper_model = agent.get("research_model") or config.model_name
+    config.research_model = helper_model
+    config.title_model = helper_model
+    return config

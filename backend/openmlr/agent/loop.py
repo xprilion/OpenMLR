@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-import asyncio
 import traceback
 from typing import Any
 
+from ..provider_context import provider_context
 from .doom_loop import detect_doom_loop
 from .llm import LLMProvider  # noqa: F401
 from .loop_executor import (
@@ -64,6 +64,19 @@ async def run_agent_turn(
 async def _run_agent(
     session: Session, tool_router: Any, user_message: str, mode: str | None = None
 ) -> None:
+    """Bind credentials/workspace each turn, including cached sessions."""
+    from ..tools.local import set_project_workspace
+    from ..tools.workspace_tools import set_workspace_context
+
+    set_project_workspace(session.workspace_path)
+    set_workspace_context(session.workspace_path)
+    with provider_context(session.config.provider_settings):
+        await _run_agent_impl(session, tool_router, user_message, mode)
+
+
+async def _run_agent_impl(
+    session: Session, tool_router: Any, user_message: str, mode: str | None = None
+) -> None:
     """Execute the agentic loop for a user message."""
     session.clear_cancel()
 
@@ -76,6 +89,7 @@ async def _run_agent(
     else:
         effective_mode = session.current_mode
     tool_router.set_mode(effective_mode)
+    session.context_manager.refresh_tokens()
 
     mode_hint = f"[Mode: {effective_mode.upper()}] " + (
         "Plan only — ask questions, create plan. "
@@ -99,20 +113,17 @@ async def _run_agent(
 
     await session.emit(AgentEvent(event_type="processing", data={"status": "thinking..."}))
 
+    truncated_responses = 0
     try:
         for _iteration in range(session.config.max_iterations):
             if session.is_cancelled():
                 await session.emit(AgentEvent(event_type="interrupted"))
                 break
 
+            tool_specs = tool_router.get_tool_specs_for_llm()
+            session.context_manager.set_tools(tool_specs)
             # Auto-compaction check
             if session.context_manager.needs_compaction():
-                _append_hint_to_last_user_msg(
-                    session.context_manager.messages,
-                    "[URGENT: Context compaction imminent] Save any unsaved findings, "
-                    "paper references, or research decisions NOW using `memory`, "
-                    "`workspace knowledge_add`, or `workspace note` before context is compressed.",
-                )
                 await session.emit(
                     AgentEvent(
                         event_type="tool_log",
@@ -151,7 +162,18 @@ async def _run_agent(
                 )
             )
 
-            tool_specs = tool_router.get_tool_specs_for_llm()
+            if session.context_manager.needs_compaction():
+                await session.emit(
+                    AgentEvent(
+                        event_type="error",
+                        data={
+                            "error": "The prompt and recent work exceed this model's context window. "
+                            "Increase Context window in Agent settings to match your server, "
+                            "or request a smaller paper section or file range."
+                        },
+                    )
+                )
+                break
             messages = session.context_manager.get_messages()
 
             if session.config.stream:
@@ -162,19 +184,26 @@ async def _run_agent(
             if result is None:
                 break
 
-            if result.usage:
-                session.context_manager.running_token_count = result.usage.get(
-                    "total_tokens",
-                    result.usage.get("input_tokens", 0) + result.usage.get("output_tokens", 0),
-                )
-
-            if result.finish_reason == "length" and result.tool_calls:
+            if result.finish_reason in ("length", "max_tokens"):
+                truncated_responses += 1
+                if truncated_responses >= 3:
+                    await session.emit(
+                        AgentEvent(
+                            event_type="error",
+                            data={
+                                "error": "The model repeatedly exceeded its response budget. Increase Maximum response tokens "
+                                "in Agent settings or ask for a smaller section. No truncated tool call was executed."
+                            },
+                        )
+                    )
+                    break
                 _append_hint_to_last_user_msg(
                     session.context_manager.messages,
                     "[System: Your response was truncated. Be more concise and focus on essential tool calls only.]",
                 )
                 continue
 
+            truncated_responses = 0
             if not result.tool_calls:
                 if result.content:
                     session.context_manager.add_message(
@@ -196,13 +225,18 @@ async def _run_agent(
                 )
             )
 
-            if result.content:
-                await session.emit(
-                    AgentEvent(
-                        event_type="assistant_message",
-                        data={"content": result.content},
-                    )
+            await session.emit(
+                AgentEvent(
+                    event_type="assistant_message",
+                    data={
+                        "content": result.content,
+                        "tool_calls": [
+                            {"id": tc.id, "name": tc.name, "arguments": tc.arguments}
+                            for tc in result.tool_calls
+                        ],
+                    },
                 )
+            )
 
             needs_approval = []
             auto_approve = []
@@ -215,17 +249,13 @@ async def _run_agent(
                 auto_approve.append(tc)
 
             if auto_approve:
-                results = await asyncio.gather(
-                    *[execute_tool(session, tool_router, tc) for tc in auto_approve],
-                    return_exceptions=True,
-                )
-
-                for tc, res in zip(auto_approve, results, strict=False):
-                    if isinstance(res, Exception):
-                        output = f"Error: {str(res)}"
-                        success = False
-                    else:
-                        output, success = res
+                # Model calls often depend on earlier calls in the same response.
+                # Serialize mutations so create/write/validate cannot race each other.
+                for tc in auto_approve:
+                    try:
+                        output, success = await execute_tool(session, tool_router, tc)
+                    except Exception as exc:
+                        output, success = f"Error: {exc}", False
 
                     session.context_manager.add_message(
                         Message(

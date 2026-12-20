@@ -1,458 +1,134 @@
-import { useState, useCallback, useMemo } from 'react';
-import {
-  FileText,
-  Columns,
-  Eye,
-  Edit3,
-  GitCompare,
-  Sparkles,
-  Download,
-  Copy,
-  Check,
-  BookOpen,
-  Plus,
-  Trash2,
-} from 'lucide-react';
-import { LatexPreview } from './LatexPreview';
-import { BibtexManager } from './BibtexManager';
-import { SectionDiffViewer } from './SectionDiffViewer';
-import type { PaperMetadata, PaperSection, BibtexEntry, SectionDiff, PaperViewMode } from './types';
+import { useEffect, useRef, useState } from 'react';
+import ReactMarkdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
+import { api } from '../../api';
+import { useChat } from '../../context/ChatContext';
+import { useProject } from '../../context/ProjectContext';
 
-const INITIAL_METADATA: PaperMetadata = {
-  title: 'Autonomous Multi-Agent Machine Learning Research Harness',
-  authors: ['OpenMLR Research Team', 'Autonomous Agent Silas'],
-  abstract:
-    'We present OpenMLR, a unified autonomous machine learning research platform that orchestrates literature discovery, hypothesis formulation, distributed experiment execution, and automated LaTeX manuscript generation. Empirical evaluations demonstrate accelerated research velocity and reproducible experimental pipelines.',
-  keywords: ['Autonomous Agents', 'Automated ML', 'Literature Reconnaissance', 'LaTeX Generation'],
-  venue: 'ICLR 2027 Submission',
-};
+interface Section { id: string; title: string; subsections?: Section[] }
+interface Paper { title: string; outline: Section[]; sections: Record<string, string>; bibliography: Record<string, string>[] }
+interface Checks { ready: boolean; sections_written: number; sections_total: number; blockers: string[]; warnings: string[] }
+interface Snapshot { paper: Paper | null; draft: string; checks: Checks }
 
-const INITIAL_SECTIONS: PaperSection[] = [
-  {
-    id: 'sec-intro',
-    title: 'Introduction',
-    level: 1,
-    content:
-      String.raw`Autonomous research agents hold great promise for democratizing scientific discovery. Traditional workflows require manual literature surveys, script debugging, and paper typesetting. In this paper, we propose a modular architecture utilizing reactive SSE streaming, asynchronous compute execution, and multi-agent peer review simulation \cite{vaswani2017attention}.`,
-  },
-  {
-    id: 'sec-method',
-    title: 'System Architecture & Methodology',
-    level: 1,
-    content:
-      'The architecture comprises three primary sub-systems:\n\n1. **Reconnaissance Engine**: Graph-based citation crawling and vector search across arXiv and Semantic Scholar.\n2. **Execution Sandbox**: High-concurrency async compute nodes supporting Singularity and Modal containers.\n3. **LaTeX Studio**: Real-time split-pane authoring with automated BibTeX resolution.',
-  },
-  {
-    id: 'sec-results',
-    title: 'Experimental Evaluation',
-    level: 1,
-    content:
-      'We evaluate our system across standard ML benchmarks. Table 1 summarizes throughput and reproduction accuracy.\n\n$$\\mathcal{L}_{total} = \\alpha \\mathcal{L}_{recon} + \\beta \\mathcal{L}_{exec} + \\gamma \\mathcal{L}_{draft}$$\n\nOur method achieves a 3.4x speedup in hypothesis validation while maintaining rigorous reproducibility.',
-  },
-  {
-    id: 'sec-conclusion',
-    title: 'Conclusion & Future Work',
-    level: 1,
-    content:
-      'We demonstrated an end-to-end autonomous research harness. Future directions include reinforcement learning from AI peer review feedback and hardware-accelerated kernel search.',
-  },
-];
-
-const INITIAL_BIBTEX: BibtexEntry[] = [
-  {
-    id: 'bib-1',
-    citationKey: 'vaswani2017attention',
-    entryType: 'article',
-    title: 'Attention is All You Need',
-    author: 'Vaswani, Ashish and Shazeer, Noam and Parmar, Niki and others',
-    year: '2017',
-    journal: 'Advances in Neural Information Processing Systems (NeurIPS)',
-    raw: '@article{vaswani2017attention,\n  title={Attention is All You Need},\n  author={Vaswani, Ashish and others},\n  journal={NeurIPS},\n  year={2017}\n}',
-  },
-];
+function download(name: string, content: string) {
+  const url = URL.createObjectURL(new Blob([content], { type: 'text/plain;charset=utf-8' }));
+  const link = document.createElement('a');
+  link.href = url; link.download = name; link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
 
 export function PaperStudio() {
-  const [metadata, setMetadata] = useState<PaperMetadata>(INITIAL_METADATA);
-  const [sections, setSections] = useState<PaperSection[]>(INITIAL_SECTIONS);
-  const [bibtexEntries, setBibtexEntries] = useState<BibtexEntry[]>(INITIAL_BIBTEX);
-  const [diffs, setDiffs] = useState<SectionDiff[]>([]);
-  const [viewMode, setViewMode] = useState<PaperViewMode>('split');
-  const [activeSectionId, setActiveSectionId] = useState<string>(INITIAL_SECTIONS[0].id);
-  const [showBibtexDrawer, setShowBibtexDrawer] = useState(false);
-  const [copiedTex, setCopiedTex] = useState(false);
+  const { currentConvUuid, effectiveTurnActive, resources, setInputText } = useChat();
+  const { setMainTab, triggerFileTreeRefresh } = useProject();
+  const draftKey = `openmlr-paper-revision-${currentConvUuid}`;
+  const [localDraft] = useState(() => {
+    try { return JSON.parse(sessionStorage.getItem(draftKey) || 'null') as { selected: string; content: string; original: string } | null; }
+    catch { return null; }
+  });
+  const loadedRef = useRef(false);
+  const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
+  const [selected, setSelected] = useState(localDraft?.selected || '');
+  const [content, setContent] = useState(localDraft?.content || '');
+  const [original, setOriginal] = useState(localDraft?.original || '');
+  const [error, setError] = useState('');
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [reload, setReload] = useState(0);
+  const dirty = content !== original;
+  const selectedRef = useRef(selected);
+  selectedRef.current = selected;
+  const dirtyRef = useRef(dirty);
+  dirtyRef.current = dirty;
 
-  const activeSection = useMemo(
-    () => sections.find((s) => s.id === activeSectionId) || sections[0],
-    [sections, activeSectionId]
-  );
-
-  const handleUpdateSectionContent = useCallback((id: string, content: string) => {
-    setSections((prev) => prev.map((s) => (s.id === id ? { ...s, content } : s)));
-  }, []);
-
-  const handleUpdateSectionTitle = useCallback((id: string, title: string) => {
-    setSections((prev) => prev.map((s) => (s.id === id ? { ...s, title } : s)));
-  }, []);
-
-  const handleAddSection = useCallback(() => {
-    const newSec: PaperSection = {
-      id: `sec-${Date.now()}`,
-      title: 'New Section',
-      level: 1,
-      content: 'Write your section content here in LaTeX or Markdown format.',
-    };
-    setSections((prev) => [...prev, newSec]);
-    setActiveSectionId(newSec.id);
-  }, []);
-
-  const handleDeleteSection = useCallback((id: string) => {
-    setSections((prev) => {
-      if (prev.length <= 1) return prev;
-      const next = prev.filter((s) => s.id !== id);
-      setActiveSectionId(next[0].id);
-      return next;
-    });
-  }, []);
-
-  // AI Actions Mock Proposer
-  const handleAiAction = useCallback(
-    (actionType: 'expand' | 'polish' | 'cite' | 'abstract') => {
-      if (!activeSection) return;
-
-      if (actionType === 'expand') {
-        const proposed = `${activeSection.content}\n\nFurthermore, theoretical convergence guarantees can be derived under standard Lipschitz continuity assumptions. Let $f: \\mathcal{X} \\to \\mathbb{R}$ represent the objective landscape.`;
-        const newDiff: SectionDiff = {
-          id: `diff-${Date.now()}`,
-          sectionId: activeSection.id,
-          sectionTitle: activeSection.title,
-          originalText: activeSection.content,
-          proposedText: proposed,
-          reason: 'Expanded section with formal mathematical formulations and convergence details.',
-          status: 'pending',
-        };
-        setDiffs((prev) => [newDiff, ...prev]);
-        setViewMode('diff');
-      } else if (actionType === 'polish') {
-        const proposed = activeSection.content
-          .replace(/We evaluate our system/g, 'We rigorously benchmark the proposed harness')
-          .replace(/comprises three primary/g, 'is hierarchically partitioned into three core');
-        const newDiff: SectionDiff = {
-          id: `diff-${Date.now()}`,
-          sectionId: activeSection.id,
-          sectionTitle: activeSection.title,
-          originalText: activeSection.content,
-          proposedText: proposed,
-          reason: 'Polished phrasing for high-impact academic publication standards.',
-          status: 'pending',
-        };
-        setDiffs((prev) => [newDiff, ...prev]);
-        setViewMode('diff');
-      } else if (actionType === 'abstract') {
-        setMetadata((prev) => ({
-          ...prev,
-          abstract: `Synthesized Overview: ${sections.map((s) => s.title).join(' -> ')}. This manuscript develops scalable autonomous methods for ML discovery.`,
-        }));
+  useEffect(() => {
+    if (!currentConvUuid) { setLoading(false); return; }
+    if (dirtyRef.current && loadedRef.current) return;
+    let cancelled = false;
+    setLoading(true);
+    api.getPaper(currentConvUuid).then((data: Snapshot) => {
+      if (!cancelled) {
+        loadedRef.current = true; setSnapshot(data);
+        if (!dirtyRef.current) {
+          const id = selectedRef.current || data.paper?.outline[0]?.id || '';
+          setSelected(id); setContent(data.paper?.sections[id] || '');
+          setOriginal(data.paper?.sections[id] || ''); setError('');
+        }
       }
-    },
-    [activeSection, sections]
-  );
+    }).catch((err: Error) => { if (!cancelled) setError(err.message); })
+      .finally(() => { if (!cancelled) setLoading(false); });
+    return () => { cancelled = true; };
+  }, [currentConvUuid, effectiveTurnActive, resources, reload]);
 
-  const handleApplyDiff = useCallback(
-    (diffId: string) => {
-      const diff = diffs.find((d) => d.id === diffId);
-      if (diff) {
-        setSections((prev) =>
-          prev.map((s) => (s.id === diff.sectionId ? { ...s, content: diff.proposedText } : s))
-        );
-        setDiffs((prev) => prev.map((d) => (d.id === diffId ? { ...d, status: 'applied' } : d)));
-        setViewMode('split');
-      }
-    },
-    [diffs]
-  );
-
-  const handleRejectDiff = useCallback((diffId: string) => {
-    setDiffs((prev) => prev.map((d) => (d.id === diffId ? { ...d, status: 'rejected' } : d)));
-  }, []);
-
-  const generateFullLatex = useCallback(() => {
-    const docHeader = String.raw`\documentclass[11pt,a4paper]{article}
-\usepackage{amsmath,amssymb,amsfonts}
-\usepackage{graphicx}
-\usepackage{hyperref}`;
-
-    const andSep = String.raw`\and`;
-    const titleBlock = String.raw`\title{` + metadata.title + String.raw`}
-\author{` + metadata.authors.join(` ${andSep} `) + String.raw`}
-\date{\today}`;
-
-    const bodySections = sections
-      .map((s) => String.raw`\section{` + s.title + '}\n' + s.content)
-      .join('\n\n');
-
-    return `${docHeader}
-
-${titleBlock}
-
-` + String.raw`\begin{document}
-\maketitle
-
-\begin{abstract}
-` + metadata.abstract + String.raw`
-\end{abstract}
-
-` + `${bodySections}
-
-` + String.raw`\bibliographystyle{plain}
-\bibliography{references}
-
-\end{document}`;
-  }, [metadata, sections]);
-
-  const handleCopyLatex = useCallback(async () => {
-    const tex = generateFullLatex();
+  useEffect(() => {
     try {
-      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(tex);
-      }
-      setCopiedTex(true);
-      setTimeout(() => setCopiedTex(false), 2000);
-    } catch {
-      /* ignore */
-    }
-  }, [generateFullLatex]);
+      if (dirty) sessionStorage.setItem(draftKey, JSON.stringify({ selected, content, original }));
+      else sessionStorage.removeItem(draftKey);
+    } catch { /* The editor still works when browser storage is unavailable. */ }
+  }, [dirty, draftKey, selected, content, original]);
 
-  const handleDownloadTex = useCallback(() => {
-    const tex = generateFullLatex();
-    const blob = new Blob([tex], { type: 'text/plain;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = 'paper.tex';
-    link.click();
-    URL.revokeObjectURL(url);
-  }, [generateFullLatex]);
+  const askAgent = (text: string) => { setInputText(text); setMainTab('agent'); };
+  const save = async () => {
+    if (!currentConvUuid || effectiveTurnActive) return;
+    setSaving(true); setError('');
+    try {
+      await api.savePaperSection(currentConvUuid, selected, content, original);
+      setOriginal(content); dirtyRef.current = false;
+      triggerFileTreeRefresh(); setReload((r) => r + 1);
+    } catch (err) { setError((err as Error).message); }
+    finally { setSaving(false); }
+  };
+  const exportSource = async (format: 'markdown' | 'latex' | 'bibtex') => {
+    if (!currentConvUuid) return;
+    try {
+      const data = await api.exportPaper(currentConvUuid);
+      download({ markdown: 'paper.md', latex: 'paper.tex', bibtex: 'references.bib' }[format], data[format]);
+    } catch (err) { setError((err as Error).message); }
+  };
 
+  const button = 'px-3 py-1.5 text-sm rounded-lg border border-border hover:bg-surface-hover disabled:opacity-40';
+  const paper = snapshot?.paper;
+  const sections = paper?.outline.flatMap((s) => [s, ...(s.subsections || [])]) || [];
   return (
-    <div className="flex flex-col flex-1 h-full overflow-hidden bg-bg">
-      {/* Top Studio Toolbar */}
-      <header className="flex items-center justify-between px-4 sm:px-6 h-13 bg-surface border-b border-border shrink-0 gap-3">
-        <div className="flex items-center gap-2 min-w-0">
-          <FileText size={18} className="text-primary shrink-0" />
-          <input
-            type="text"
-            className="bg-transparent text-sm font-semibold text-text border-none focus:outline-none focus:ring-1 focus:ring-primary/40 rounded px-1.5 py-0.5 truncate max-w-xs sm:max-w-md"
-            value={metadata.title}
-            onChange={(e) => setMetadata((m) => ({ ...m, title: e.target.value }))}
-            placeholder="Paper Title"
-          />
+    <div className="flex flex-col flex-1 min-h-0">
+      {error && <div role="alert" className="p-3 text-error border-b border-border">{error} <button className={button} onClick={() => setReload((r) => r + 1)}>Retry</button></div>}
+      {loading && !snapshot ? <p role="status" className="p-6 text-text-dim">Loading manuscript…</p> : !paper ? (
+        <div className="flex flex-1 flex-col items-center justify-center gap-4 p-8 text-center">
+          <h2 className="text-xl font-semibold">Your research manuscript</h2>
+          <p className="max-w-md text-text-dim">Draft sections with the agent. The paper, citations and source files will appear here as they are saved.</p>
+          <button className={button} onClick={() => askAgent('Help me plan a complete research paper. Start with the research question, available evidence, baselines and experiments, then propose an outline with limitations and reproducibility details.')}>Plan a paper</button>
         </div>
-
-        {/* View Mode Controls */}
-        <div className="flex items-center gap-1 bg-bg border border-border rounded-lg p-0.5">
-          <button
-            type="button"
-            className={`flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md transition-colors ${
-              viewMode === 'split' ? 'bg-surface text-primary shadow-xs' : 'text-text-dim hover:text-text'
-            }`}
-            onClick={() => setViewMode('split')}
-            title="Split Editor & Preview"
-          >
-            <Columns size={14} />
-            <span className="hidden sm:inline">Split</span>
-          </button>
-          <button
-            type="button"
-            className={`flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md transition-colors ${
-              viewMode === 'editor' ? 'bg-surface text-primary shadow-xs' : 'text-text-dim hover:text-text'
-            }`}
-            onClick={() => setViewMode('editor')}
-            title="Editor Only"
-          >
-            <Edit3 size={14} />
-            <span className="hidden sm:inline">Editor</span>
-          </button>
-          <button
-            type="button"
-            className={`flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md transition-colors ${
-              viewMode === 'preview' ? 'bg-surface text-primary shadow-xs' : 'text-text-dim hover:text-text'
-            }`}
-            onClick={() => setViewMode('preview')}
-            title="Live Manuscript Preview"
-          >
-            <Eye size={14} />
-            <span className="hidden sm:inline">Preview</span>
-          </button>
-          <button
-            type="button"
-            className={`flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md transition-colors ${
-              viewMode === 'diff' ? 'bg-surface text-primary shadow-xs' : 'text-text-dim hover:text-text'
-            }`}
-            onClick={() => setViewMode('diff')}
-            title="Review AI Proposals"
-          >
-            <GitCompare size={14} />
-            <span className="hidden sm:inline">Diff</span>
-            {diffs.some((d) => d.status === 'pending') && (
-              <span className="w-1.5 h-1.5 rounded-full bg-primary" />
-            )}
-          </button>
-        </div>
-
-        {/* AI & Export Actions */}
-        <div className="flex items-center gap-1.5">
-          <button
-            type="button"
-            className="flex items-center gap-1 text-xs bg-surface border border-border text-text-dim hover:text-text hover:bg-surface-hover px-2.5 py-1.5 rounded-lg transition-colors"
-            onClick={() => handleAiAction('expand')}
-            title="AI Expand Section"
-          >
-            <Sparkles size={14} className="text-primary" />
-            <span className="hidden md:inline">AI Expand</span>
-          </button>
-          <button
-            type="button"
-            className={`flex items-center gap-1 text-xs px-2.5 py-1.5 rounded-lg border transition-colors ${
-              showBibtexDrawer
-                ? 'bg-primary/10 border-primary text-primary'
-                : 'bg-surface border-border text-text-dim hover:text-text hover:bg-surface-hover'
-            }`}
-            onClick={() => setShowBibtexDrawer((v) => !v)}
-            title="Toggle BibTeX Manager"
-          >
-            <BookOpen size={14} />
-            <span className="hidden md:inline">BibTeX</span>
-          </button>
-          <button
-            type="button"
-            className="p-1.5 text-text-dim hover:text-text hover:bg-surface-hover rounded-lg transition-colors border border-border"
-            onClick={handleCopyLatex}
-            title="Copy LaTeX source"
-          >
-            {copiedTex ? <Check size={16} className="text-success" /> : <Copy size={16} />}
-          </button>
-          <button
-            type="button"
-            className="flex items-center gap-1 text-xs bg-primary text-white font-medium px-2.5 py-1.5 rounded-lg hover:bg-primary-hover transition-colors"
-            onClick={handleDownloadTex}
-            title="Export .tex source"
-          >
-            <Download size={14} />
-            <span className="hidden sm:inline">Export</span>
-          </button>
-        </div>
-      </header>
-
-      {/* Main Workspace Layout */}
-      <div className="flex flex-1 overflow-hidden relative">
-        {/* Section Navigation Sidebar */}
-        <aside className="w-52 bg-surface border-r border-border flex flex-col shrink-0 hidden md:flex">
-          <div className="p-3 border-b border-border flex items-center justify-between">
-            <span className="text-xs font-semibold text-text-dim uppercase tracking-wider">Sections</span>
-            <button
-              type="button"
-              className="p-1 rounded text-text-dim hover:text-text hover:bg-surface-hover transition-colors"
-              onClick={handleAddSection}
-              title="Add section"
-            >
-              <Plus size={14} />
-            </button>
+      ) : (
+        <>
+          <header className="p-4 border-b border-border flex flex-wrap items-center gap-3">
+            <div className="flex-1 min-w-0"><h2 className="font-semibold truncate">{paper.title}</h2>
+              <p role="status" className="text-xs text-text-dim">{snapshot.checks.sections_written}/{snapshot.checks.sections_total} sections complete · {snapshot.checks.ready ? 'Structure and citation keys checked' : 'Draft needs attention'}{dirty ? ' · Unsaved revision' : ''}</p>
+            </div>
+            <button className={button} disabled={dirty || effectiveTurnActive} onClick={() => askAgent('Review the current manuscript against its sources and experiment logs. Use writing check, verify claims and citations, and identify missing baselines, uncertainty estimates, limitations and reproducibility details. Do not invent evidence.')}>Review with agent</button>
+            <details className="relative"><summary className={`${button} cursor-pointer`}>Export sources</summary>
+              <div className="absolute right-0 z-10 bg-surface border border-border rounded-lg p-2 flex flex-col gap-2">
+                {(['markdown', 'latex', 'bibtex'] as const).map((format) => <button key={format} className={button} disabled={dirty || effectiveTurnActive} onClick={() => exportSource(format)}>{format === 'markdown' ? 'Markdown' : format === 'latex' ? 'LaTeX' : 'BibTeX'}</button>)}
+              </div>
+            </details>
+          </header>
+          <div className="p-3 border-b border-border flex flex-wrap items-center gap-2">
+            <label htmlFor="paper-section" className="text-sm">Section</label>
+            <select id="paper-section" value={selected} disabled={dirty || saving} onChange={(e) => { const id = e.target.value; setSelected(id); setContent(paper.sections[id] || ""); setOriginal(paper.sections[id] || ""); }} className="bg-surface border border-border rounded-lg px-2 py-1 text-sm max-w-full">
+              {sections.map((s) => <option key={s.id} value={s.id}>{s.title}</option>)}
+            </select>
+            <button className={button} disabled={!dirty || saving || effectiveTurnActive} onClick={save}>{saving ? 'Saving…' : 'Save revision'}</button>
+            {dirty && <button className={button} disabled={saving} onClick={() => { setContent(original); dirtyRef.current = false; setReload((r) => r + 1); }}>Discard revision</button>}
+            {effectiveTurnActive && <span className="text-xs text-text-dim">Agent is working. Editing resumes when it finishes.</span>}
           </div>
-          <nav className="flex-1 overflow-y-auto p-2 flex flex-col gap-1">
-            {sections.map((sec, idx) => (
-              <button
-                type="button"
-                key={sec.id}
-                className={`flex items-center justify-between px-2.5 py-1.5 rounded-lg text-xs font-medium text-left transition-colors group ${
-                  activeSectionId === sec.id
-                    ? 'bg-primary/10 text-primary'
-                    : 'text-text-dim hover:text-text hover:bg-surface-hover'
-                }`}
-                onClick={() => setActiveSectionId(sec.id)}
-              >
-                <span className="truncate">
-                  {idx + 1}. {sec.title}
-                </span>
-                {sections.length > 1 && (
-                  <button
-                    type="button"
-                    className="opacity-0 group-hover:opacity-100 p-0.5 text-text-dim hover:text-error transition-opacity"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      handleDeleteSection(sec.id);
-                    }}
-                    title="Delete section"
-                  >
-                    <Trash2 size={12} />
-                  </button>
-                )}
-              </button>
-            ))}
-          </nav>
-        </aside>
-
-        {/* Center Workspace */}
-        <div className="flex flex-1 overflow-hidden">
-          {viewMode === 'diff' ? (
-            <SectionDiffViewer
-              diffs={diffs}
-              onApplyDiff={handleApplyDiff}
-              onRejectDiff={handleRejectDiff}
-            />
-          ) : (
-            <>
-              {/* Left: Editor Pane */}
-              {(viewMode === 'split' || viewMode === 'editor') && activeSection && (
-                <div className="flex-1 flex flex-col border-r border-border bg-bg min-w-[320px]">
-                  <div className="p-3 border-b border-border bg-surface flex items-center gap-2 shrink-0">
-                    <span className="text-xs font-mono text-primary font-semibold">Section:</span>
-                    <input
-                      type="text"
-                      className="bg-transparent text-xs font-semibold text-text border-none focus:outline-none focus:ring-1 focus:ring-primary/40 rounded px-1 py-0.5 flex-1"
-                      value={activeSection.title}
-                      onChange={(e) => handleUpdateSectionTitle(activeSection.id, e.target.value)}
-                    />
-                  </div>
-                  <textarea
-                    className="flex-1 p-4 bg-bg text-text font-mono text-xs leading-relaxed focus:outline-none resize-none border-none"
-                    value={activeSection.content}
-                    onChange={(e) => handleUpdateSectionContent(activeSection.id, e.target.value)}
-                    placeholder="Write section body in LaTeX / Markdown..."
-                  />
-                </div>
-              )}
-
-              {/* Right: Live Manuscript Preview */}
-              {(viewMode === 'split' || viewMode === 'preview') && (
-                <div className="flex-1 flex flex-col bg-surface min-w-[340px]">
-                  <LatexPreview
-                    metadata={metadata}
-                    sections={sections}
-                    bibtexEntries={bibtexEntries}
-                  />
-                </div>
-              )}
-            </>
-          )}
-        </div>
-
-        {/* Right Drawer: BibTeX Manager */}
-        {showBibtexDrawer && (
-          <div className="w-80 border-l border-border bg-surface shrink-0 animate-in slide-in-from-right duration-200">
-            <BibtexManager
-              entries={bibtexEntries}
-              onAddEntry={(newEntry) => setBibtexEntries((prev) => [newEntry, ...prev])}
-              onDeleteEntry={(id) => setBibtexEntries((prev) => prev.filter((b) => b.id !== id))}
-              onInsertCite={(key) => {
-                if (activeSection) {
-                  const citeCode = String.raw`\cite{${key}}`;
-                  handleUpdateSectionContent(activeSection.id, `${activeSection.content} ${citeCode}`);
-                }
-              }}
-            />
+          <div className="flex flex-col lg:flex-row flex-1 min-h-0 overflow-auto">
+            <textarea aria-label="Section content" value={content} onChange={(e) => { dirtyRef.current = e.target.value !== original; setContent(e.target.value); }} readOnly={effectiveTurnActive || saving} className="min-h-64 lg:min-h-0 lg:w-1/2 flex-1 p-5 bg-bg text-text font-mono text-sm resize-none border-b lg:border-r border-border focus:outline-none" placeholder="Write this section with citations such as [@source-key]." />
+            <div className="lg:w-1/2 flex-1 p-6 overflow-auto"><div className="prose max-w-none"><ReactMarkdown remarkPlugins={[remarkGfm]}>{snapshot.draft}</ReactMarkdown></div></div>
           </div>
-        )}
-      </div>
+          <details className="border-t border-border p-3 max-h-48 overflow-auto text-sm">
+            <summary className="cursor-pointer text-text-dim">Manuscript checks and source verification</summary>
+            <ul className="mt-2 list-disc pl-5">{[...snapshot.checks.blockers, ...snapshot.checks.warnings].map((text, i) => <li key={i}>{text}</li>)}</ul>
+          </details>
+        </>
+      )}
     </div>
   );
 }

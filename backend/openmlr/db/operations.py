@@ -699,6 +699,39 @@ async def search_conversations(
     """
     from sqlalchemy import func, text
 
+    if db.get_bind().dialect.name == "sqlite":
+        # SQLite keeps local setup self-contained; use a portable text search.
+        escaped = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        stmt = (
+            select(Conversation, Message.content)
+            .join(Message, Message.conversation_id == Conversation.id)
+            .where(
+                Conversation.user_id == user_id,
+                Message.role.in_(["user", "assistant"]),
+                Message.content.ilike(f"%{escaped}%", escape="\\"),
+            )
+        )
+        if project_id is not None:
+            stmt = stmt.where(Conversation.project_id == project_id)
+        rows = (await db.execute(stmt.order_by(Message.id.desc()).limit(limit * 3))).all()
+        found, seen = [], set()
+        for conv, content in rows:
+            if conv.id in seen:
+                continue
+            seen.add(conv.id)
+            found.append(
+                {
+                    "conversation_id": conv.id,
+                    "conversation_uuid": conv.uuid,
+                    "title": conv.title,
+                    "snippet": content[:300],
+                    "created_at": conv.created_at.isoformat() if conv.created_at else None,
+                }
+            )
+            if len(found) >= limit:
+                break
+        return found
+
     # Build the search query using PostgreSQL FTS functions
     ts_query = func.plainto_tsquery("english", query)
     ts_vector = func.to_tsvector("english", Message.content)

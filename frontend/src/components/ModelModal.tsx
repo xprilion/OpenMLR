@@ -94,6 +94,7 @@ export function ModelModal({ currentModel, onModelChange }: Props) {
   const [tab, setTab] = useState<Tab>('models');
   const [providers, setProviders] = useState<Provider[]>([]);
   const [models, setModels] = useState<ModelInfo[]>([]);
+  const [modelErrors, setModelErrors] = useState<string[]>([]);
   const [recentModels, setRecentModels] = useState<ModelInfo[]>([]);
   const [loading, setLoading] = useState(false);
   const [search, setSearch] = useState('');
@@ -111,6 +112,7 @@ export function ModelModal({ currentModel, onModelChange }: Props) {
       const provs = pData.providers || [];
       setProviders(provs);
       setModels(mData.models || []);
+      setModelErrors(mData.errors || []);
       setRecentModels(mData.recent_models || []);
     } catch {
       // ignore
@@ -310,6 +312,7 @@ export function ModelModal({ currentModel, onModelChange }: Props) {
             {/* Models tab */}
             {tab === 'models' && (
               <div className="flex-1 flex flex-col overflow-hidden p-4 min-h-0">
+                {modelErrors.map((error) => <p key={error} role="alert" className="text-xs text-error mb-2">{error}</p>)}
                 {/* Search + Provider filter — always visible */}
                 <div className="flex gap-2 mb-3 shrink-0">
                   <div className="relative flex-1">

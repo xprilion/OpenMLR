@@ -373,3 +373,27 @@ require_plan_approval: true # require approval before executing plans
 ```
 
 Override per-user via **Settings > Agent**.
+
+## Small and local models
+
+The agent uses the selected model for title and research helper calls unless you
+choose an explicit helper model. Local/custom endpoint settings are retained in
+interactive and background sessions. Local provider URLs and source tokens are
+saved under the provider's actual setting name, rather than a generic API-key
+suffix.
+
+| Setting | Default | Purpose |
+|---|---|---|
+| `agent.context_window` / `OPEN_MLR_CONTEXT_WINDOW` | `0` | Auto context capacity; set to the configured server capacity |
+| `agent.max_output_tokens` / `OPEN_MLR_MAX_OUTPUT_TOKENS` | `2048` | Response cap, further bounded by available context |
+| Unknown cloud capacity | `32768` | Conservative fallback |
+| Local/custom auto capacity | `4096` | Conservative fallback for Ollama/LM Studio/local prefixes |
+
+Use a model with tool calling enabled. Draft one section at a time and request
+bounded paper sections/file ranges. A context error identifies when the request
+cannot fit; OpenMLR does not silently discard the current task or increase your
+model server's context setting.
+
+Native startup defaults to SQLite at `data/openmlr.db`; PostgreSQL can be selected
+with `DATABASE_URL`. `docker-compose.local.yml` uses one app and persistent
+volumes. The production stack retains PostgreSQL and optional durable workers.

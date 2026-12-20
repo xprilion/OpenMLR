@@ -31,7 +31,7 @@ class TestAgentConfigDefaults:
         assert AgentConfig().untouched_messages == 5
 
     def test_default_max_tokens_default(self):
-        assert AgentConfig().default_max_tokens == 200_000
+        assert AgentConfig().default_max_tokens == 32_768
 
     def test_confirm_sandbox_creation_default(self):
         assert AgentConfig().confirm_sandbox_creation is True
@@ -109,13 +109,13 @@ class TestGetModelMaxTokensKnown:
 
 class TestGetModelMaxTokensUnknown:
     def test_unknown_model_returns_default(self):
-        assert get_model_max_tokens("my-custom-model") == 200_000
+        assert get_model_max_tokens("my-custom-model") == 32_768
 
     def test_empty_string_returns_default(self):
-        assert get_model_max_tokens("") == 200_000
+        assert get_model_max_tokens("") == 32_768
 
     def test_gibberish_returns_default(self):
-        assert get_model_max_tokens("xyzzy-9000-turbo-ultra") == 200_000
+        assert get_model_max_tokens("xyzzy-9000-turbo-ultra") == 32_768
 
 
 # ---------------------------------------------------------------------------

@@ -75,7 +75,7 @@ async def _async_process_message(
     from ..agent.loop import run_agent_turn
     from ..agent.prompts import build_system_prompt
     from ..agent.session import Session
-    from ..config import load_config
+    from ..config import apply_user_settings, load_config
     from ..sandbox.manager import SandboxManager
     from ..tools.registry import create_tool_router
 
@@ -104,7 +104,9 @@ async def _async_process_message(
 
         # Load existing messages for context
         messages = await ops.get_messages(db, conversation_id)
-        existing_messages = [{"role": m.role, "content": m.content} for m in messages]
+        from ..agent.context import restore_history
+
+        existing_messages = restore_history(messages)
 
         if not is_redelivery:
             # First execution: persist the user message
@@ -123,10 +125,13 @@ async def _async_process_message(
     config = load_config()
     if model:
         config.model_name = model
+    async with worker_session() as db:
+        apply_user_settings(config, await ops.get_all_settings(db, user_id))
 
     session = Session(config=config, conversation_id=conversation_id)
     sandbox_manager = SandboxManager()
     tool_router = create_tool_router(sandbox_manager)
+    tool_router.set_context(user_id=user_id)
 
     # Track MCP manager for cleanup in finally block
     mcp_manager = None
@@ -143,6 +148,7 @@ async def _async_process_message(
                     from ..tools.local import set_project_workspace
                     from ..tools.workspace_tools import set_workspace_context
 
+                    session.workspace_path = project.workspace_path
                     set_workspace_context(project.workspace_path)
                     set_project_workspace(project.workspace_path)
                     logger.info(
@@ -178,11 +184,38 @@ async def _async_process_message(
         except Exception as e:
             logger.warning(f"Worker job {job_id}: failed to load MCP servers - {e}")
 
+    project_context = knowledge_context = memory_context = ""
+    if session.workspace_path:
+        from pathlib import Path
+
+        from ..services.session_manager import _scan_context_file
+        from ..workspace.knowledge import KnowledgeGraph
+
+        context_file = Path(session.workspace_path) / ".openmlr.md"
+        if context_file.is_file():
+            raw = context_file.read_text(encoding="utf-8")[:8000]
+            if _scan_context_file(raw)[0]:
+                project_context = raw
+        knowledge_context = KnowledgeGraph(session.workspace_path).get_context_for_conversation(
+            max_tokens_approx=1500
+        )
+    from ..tools.memory_tool import load_memory_for_prompt
+
+    async with worker_session() as db:
+        memory_context = await load_memory_for_prompt(user_id, session, db)
+
     # Build and set system prompt
     session.context_manager.system_prompt = build_system_prompt(
-        tool_specs=tool_router.get_raw_specs(),
+        tool_specs=[
+            tool_router.get_tool(t["function"]["name"])
+            for t in tool_router.get_tool_specs_for_llm()
+        ],
+        config=config,
         mode=mode if mode in ("plan", "execute") else "plan",
         username="user",
+        project_context=project_context,
+        knowledge_context=knowledge_context,
+        memory_context=memory_context,
     )
 
     # Load existing messages into context.
@@ -195,6 +228,9 @@ async def _async_process_message(
     for msg in history:
         session.context_manager.add_message(msg)
 
+    session.context_manager._patch_dangling_tool_calls()
+    session.context_manager.refresh_tokens()
+
     # Wire event broadcasting to Redis pub/sub
     async def _broadcast(event: AgentEvent):
         # Add job_id to events for client filtering
@@ -205,9 +241,17 @@ async def _async_process_message(
         await publish_event(event)
 
         # Persist assistant messages and tool outputs
-        if event.event_type == "assistant_message" and event.data.get("content"):
+        if event.event_type == "assistant_message" and (
+            event.data.get("content") or event.data.get("tool_calls")
+        ):
             async with worker_session() as db:
-                await ops.add_message(db, conversation_id, "assistant", event.data["content"])
+                await ops.add_message(
+                    db,
+                    conversation_id,
+                    "assistant",
+                    event.data.get("content", ""),
+                    {"tool_calls": event.data.get("tool_calls", [])},
+                )
         elif event.event_type == "tool_output" and event.data:
             async with worker_session() as db:
                 await ops.add_message(

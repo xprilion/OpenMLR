@@ -272,7 +272,7 @@ class TestAssistantMessagePersistence:
         assert "Let me search for that." in contents
         assert "Here are the results." in contents
 
-    async def test_no_assistant_message_for_empty_text_with_tool_calls(self, config):
+    async def test_persists_tool_calls_even_without_assistant_text(self, config):
         """When LLM returns empty text + tool calls, no assistant_message should be emitted."""
         session = Session(config=config)
         session.config.stream = False
@@ -315,8 +315,8 @@ class TestAssistantMessagePersistence:
 
         assistant_msgs = [e for e in emitted if e.event_type == "assistant_message"]
         contents = [e.data["content"] for e in assistant_msgs]
-        assert "" not in contents
         assert "Done." in contents
+        assert assistant_msgs[0].data["tool_calls"][0]["id"] == "tc1"
 
 
 class TestRunAgentTurn:

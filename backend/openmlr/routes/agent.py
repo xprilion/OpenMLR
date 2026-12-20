@@ -788,7 +788,9 @@ async def _get_conv_or_404(db, uuid: str, user_id: int):
 
 async def _load_messages(db, conv_id: int) -> list[dict]:
     msgs = await ops.get_messages(db, conv_id)
-    return [{"role": m.role, "content": m.content} for m in msgs]
+    from ..agent.context import restore_history
+
+    return restore_history(msgs)
 
 
 def _conv_dict(c) -> dict:
@@ -857,8 +859,18 @@ def _msg_dict(m) -> dict:
 def _wire_persistence(active, db, conv_id: int):
     async def _persist(event: AgentEvent):
         try:
-            if event.event_type == "assistant_message" and event.data and event.data.get("content"):
-                await ops.add_message(db, conv_id, "assistant", event.data["content"])
+            if (
+                event.event_type == "assistant_message"
+                and event.data
+                and (event.data.get("content") or event.data.get("tool_calls"))
+            ):
+                await ops.add_message(
+                    db,
+                    conv_id,
+                    "assistant",
+                    event.data.get("content", ""),
+                    {"tool_calls": event.data.get("tool_calls", [])},
+                )
             elif event.event_type == "tool_output" and event.data:
                 await ops.add_message(
                     db,
@@ -880,7 +892,7 @@ def _wire_persistence(active, db, conv_id: int):
 async def _auto_title(sm, event_bus, db, conv_id, uuid, messages):
     """Generate a title for the conversation using LLM."""
     from ..agent.llm import LLMProvider
-    from ..config import AgentConfig, detect_cheap_model
+    from ..config import apply_user_settings, load_config
 
     try:
         # Try session-based generation first
@@ -888,7 +900,12 @@ async def _auto_title(sm, event_bus, db, conv_id, uuid, messages):
 
         # Fallback: generate without session using cheap model
         if not title and messages:
-            config = AgentConfig(title_model=detect_cheap_model())
+            conv = await ops.get_conversation_by_id(db, conv_id)
+            config = load_config()
+            if conv:
+                if conv.model:
+                    config.model_name = conv.model
+                apply_user_settings(config, await ops.get_all_settings(db, conv.user_id))
             title = await LLMProvider.generate_title(messages, config)
 
         if title:

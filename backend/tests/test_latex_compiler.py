@@ -123,12 +123,14 @@ class TestMarkdownToLatex:
             "affiliation": "AI Lab",
             "email": "dr@example.com",
         }
-        tex = markdown_to_latex(md, title="My Paper Title", author_info=author_info, bib_content="dummy")
+        tex = markdown_to_latex(
+            md, title="My Paper Title", author_info=author_info, bib_content="dummy"
+        )
         assert r"\documentclass" in tex
         assert r"\title{My Paper Title}" in tex
         assert "Dr. Research" in tex
         assert r"\section{Introduction}" in tex
-        assert r"\subsubsection{Background}" in tex
+        assert r"\subsection{Background}" in tex
         assert r"\cite{lecun2015}" in tex
         assert r"\textbf{Bold text}" in tex
         assert r"\textit{italic text}" in tex
@@ -152,7 +154,8 @@ class TestCompileLatex:
         """
         with patch("openmlr.tools.latex_compiler.get_available_latex_engine", return_value=None):
             res = await compile_latex(valid_tex)
-            assert res.success is True
+            assert res.success is False
+            assert res.pdf_bytes is None
             assert res.engine_used == "static-validator"
             assert "Static syntax analysis passed" in res.log
 
@@ -170,7 +173,9 @@ class TestCompileLatex:
         mock_proc.communicate.return_value = (b"Tectonic finished", b"")
         mock_proc.returncode = 0
 
-        with patch("openmlr.tools.latex_compiler.get_available_latex_engine", return_value="tectonic"):
+        with patch(
+            "openmlr.tools.latex_compiler.get_available_latex_engine", return_value="tectonic"
+        ):
             with patch("asyncio.create_subprocess_exec", return_value=mock_proc):
                 res = await compile_latex(valid_tex, work_dir=tmp_path)
                 assert res.success is True
@@ -216,3 +221,43 @@ class TestLatexCompilerTool:
         assert ok is True
         assert r"\documentclass" in result
         assert r"\section{Intro}" in result
+
+
+async def test_compile_rejects_source_outside_workspace(tmp_path):
+    from openmlr.agent.session import Session
+    from openmlr.config import AgentConfig
+    from openmlr.tools.latex_compiler import _handle_latex_tool
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    outside = tmp_path / "outside.tex"
+    outside.write_text(r"\documentclass{article}\begin{document}Outside\end{document}")
+    session = Session(AgentConfig(), workspace_path=str(workspace))
+    with patch("openmlr.tools.latex_compiler.compile_latex") as compile:
+        output, ok = await _handle_latex_tool("compile", tex_path="../outside.tex", session=session)
+    assert not ok
+    compile.assert_not_called()
+    assert "inside the project workspace" in output
+
+
+async def test_compile_file_keeps_source_and_persists_pdf(tmp_path):
+    from openmlr.agent.session import Session
+    from openmlr.config import AgentConfig
+    from openmlr.tools.latex_compiler import LaTeXCompilationResult, _handle_latex_tool
+
+    source = tmp_path / "paper.tex"
+    text = r"\documentclass{article}\begin{document}Source\end{document}"
+    source.write_text(text)
+    (tmp_path / "references.bib").write_text("@misc{fixture,title={Fixture}}")
+    session = Session(AgentConfig(), workspace_path=str(tmp_path))
+    result = LaTeXCompilationResult(success=True, pdf_bytes=b"%PDF fixture", engine_used="fixture")
+    with patch(
+        "openmlr.tools.latex_compiler.compile_latex", new=AsyncMock(return_value=result)
+    ) as compile:
+        output, ok = await _handle_latex_tool("compile", tex_path="paper.tex", session=session)
+    assert ok
+    assert compile.call_args.kwargs["source_path"] == source
+    assert "Fixture" in compile.call_args.kwargs["bib_content"]
+    assert source.read_text() == text
+    assert next((tmp_path / "outputs/papers").glob("*.pdf")).read_bytes() == b"%PDF fixture"
+    assert "outputs/papers/" in output

@@ -111,7 +111,7 @@ services:
 
   # Frontend dev server with hot-reload (HMR) — access UI at :5173
   frontend:
-    image: node:20-slim
+    image: node:22-slim
     working_dir: /app/frontend
     command: sh -c "corepack enable && pnpm install && pnpm dev"
     ports:

@@ -1,4 +1,4 @@
-import { Suspense, lazy, useEffect, useMemo } from 'react';
+import { Suspense, lazy, useState } from 'react';
 import { X } from 'lucide-react';
 import { MessageList } from '../MessageList';
 import { InputArea } from '../InputArea';
@@ -6,77 +6,23 @@ import { ApprovalModal } from '../ApprovalModal';
 import { TodoReviewDrawer } from '../TodoReviewDrawer';
 import { QuestionDrawer } from '../QuestionDrawer';
 import { ImageViewer } from '../ImageViewer';
-import { StudioTabsPicker } from './StudioTabsPicker';
-import { GenerativeTabPromptBanner } from './GenerativeTabPromptBanner';
 import { useChat } from '../../context/ChatContext';
-import { useProject, type MainTab, CORE_TABS } from '../../context/ProjectContext';
+import { useProject, CORE_TABS } from '../../context/ProjectContext';
 import { useCompute } from '../../context/ComputeContext';
 import { nextMsgId } from '../../context/agentEventReducers';
 
+const PdfViewer = lazy(() => import("../PdfViewer").then((m) => ({ default: m.PdfViewer })));
 const TerminalPanel = lazy(() => import('../Terminal').then((m) => ({ default: m.Terminal })));
 const EditorPanel = lazy(() => import('../EditorPanel').then((m) => ({ default: m.EditorPanel })));
 const PaperStudio = lazy(() => import('../paper/PaperStudio').then((m) => ({ default: m.PaperStudio })));
-const CitationGraph = lazy(() =>
-  import('../research/CitationGraph').then((m) => ({ default: m.CitationGraph }))
-);
-const RunDashboard = lazy(() =>
-  import('../experiments/RunDashboard').then((m) => ({ default: m.RunDashboard }))
-);
-const PeerReviewStudio = lazy(() =>
-  import('../review/PeerReviewStudio').then((m) => ({ default: m.PeerReviewStudio }))
-);
-const EvalBenchmarkDashboard = lazy(() =>
-  import('../eval/EvalBenchmarkDashboard').then((m) => ({ default: m.EvalBenchmarkDashboard }))
-);
-const ResearchWorkflowStudio = lazy(() =>
-  import('../research/ResearchWorkflowStudio').then((m) => ({ default: m.ResearchWorkflowStudio }))
-);
-const DatasetStudio = lazy(() =>
-  import('../datasets/DatasetStudio').then((m) => ({ default: m.DatasetStudio }))
-);
-const SweepStudio = lazy(() =>
-  import('../sweeps/SweepStudio').then((m) => ({ default: m.SweepStudio }))
-);
-const ModelStudio = lazy(() =>
-  import('../models/ModelStudio').then((m) => ({ default: m.ModelStudio }))
-);
-const FigureStudio = lazy(() =>
-  import('../figures/FigureStudio').then((m) => ({ default: m.FigureStudio }))
-);
-const AblationStudio = lazy(() =>
-  import('../ablation/AblationStudio').then((m) => ({ default: m.AblationStudio }))
-);
-const ReproducibilityStudio = lazy(() =>
-  import('../reproducibility/ReproducibilityStudio').then((m) => ({ default: m.ReproducibilityStudio }))
-);
-
-interface TabLabelMeta {
-  id: MainTab;
-  label: string;
-}
-
-const TAB_METADATA: Record<MainTab, TabLabelMeta> = {
-  agent: { id: 'agent', label: 'Agent' },
-  editor: { id: 'editor', label: 'Editor' },
-  terminal: { id: 'terminal', label: 'Terminal' },
-  image: { id: 'image', label: 'Image Preview' },
-  workflow: { id: 'workflow', label: 'Workflow' },
-  paper: { id: 'paper', label: 'Paper Studio' },
-  research: { id: 'research', label: 'Citation Graph' },
-  experiments: { id: 'experiments', label: 'Experiments' },
-  datasets: { id: 'datasets', label: 'Datasets' },
-  sweeps: { id: 'sweeps', label: 'Sweeps' },
-  models: { id: 'models', label: 'Models' },
-  figures: { id: 'figures', label: 'Figures' },
-  ablation: { id: 'ablation', label: 'Ablations' },
-  reproducibility: { id: 'reproducibility', label: 'Reproducibility' },
-  review: { id: 'review', label: 'Peer Review' },
-  eval: { id: 'eval', label: 'Benchmarks' },
-};
+const TAB_LABELS = { agent: 'Research', paper: 'Paper', editor: 'Files', terminal: 'Terminal', image: 'Image' };
 
 export function ChatContainer() {
+  const [terminalOpened, setTerminalOpened] = useState(false);
+  const [paperOpened, setPaperOpened] = useState(false);
   const {
     messages,
+    currentConvUuid,
     effectiveProcessing,
     effectiveTurnActive,
     conversationLoading,
@@ -100,9 +46,6 @@ export function ChatContainer() {
     activeProject,
     mainTab,
     setMainTab,
-    enabledTabs,
-    disableTab,
-    promptToOpenTab,
     openFiles,
     activeFilePath,
     setActiveFilePath,
@@ -113,50 +56,6 @@ export function ChatContainer() {
 
   const { mcpServers, terminalConnected, setTerminalConnected } = useCompute();
 
-  // Generative UI: inspect recent tool events to suggest specialized tabs with user permission
-  useEffect(() => {
-    if (messages.length === 0) return;
-    const lastMsg = messages[messages.length - 1];
-    if (lastMsg.role !== 'assistant') return;
-
-    const content = lastMsg.content.toLowerCase();
-    if (content.includes('ablation') && !enabledTabs.includes('ablation')) {
-      promptToOpenTab(
-        'ablation',
-        'Ablation Studio',
-        'Ablation study or significance testing detected in research flow.'
-      );
-    } else if ((content.includes('latex') || content.includes('bibtex') || content.includes('paper draft')) && !enabledTabs.includes('paper')) {
-      promptToOpenTab(
-        'paper',
-        'Paper Studio',
-        'LaTeX paper drafting or BibTeX compilation activity detected.'
-      );
-    } else if ((content.includes('figure') || content.includes('tikz') || content.includes('plot')) && !enabledTabs.includes('figures')) {
-      promptToOpenTab(
-        'figures',
-        'Figures Studio',
-        'Publication diagram and vector plot activity detected.'
-      );
-    } else if (content.includes('hyperparameter sweep') && !enabledTabs.includes('sweeps')) {
-      promptToOpenTab(
-        'sweeps',
-        'Sweep Studio',
-        'Hyperparameter exploration and parallel coordinates detected.'
-      );
-    } else if (content.includes('reproducibility audit') && !enabledTabs.includes('reproducibility')) {
-      promptToOpenTab(
-        'reproducibility',
-        'Reproducibility Studio',
-        'Reproducibility checklist or audit score ready for inspection.'
-      );
-    }
-  }, [messages, enabledTabs, promptToOpenTab]);
-
-  const activeTabsList = useMemo(() => {
-    return enabledTabs.map((id) => TAB_METADATA[id] || { id, label: id });
-  }, [enabledTabs]);
-
   return (
     <div className="flex flex-col flex-1 overflow-hidden relative">
       {/* Focused tab bar with dynamic on-demand tabs */}
@@ -165,9 +64,9 @@ export function ChatContainer() {
         className="flex items-center justify-between border-b border-border shrink-0 bg-surface px-2 sm:px-4 overflow-x-auto"
       >
         <div className="flex items-center gap-1">
-          {activeTabsList.map((tab) => {
+          {CORE_TABS.map((id) => {
+            const tab = { id, label: TAB_LABELS[id] };
             const isSelected = mainTab === tab.id;
-            const isCore = CORE_TABS.includes(tab.id);
 
             return (
               <div
@@ -181,7 +80,7 @@ export function ChatContainer() {
                   role="tab"
                   aria-selected={isSelected}
                   className="flex items-center gap-1.5 focus:outline-none"
-                  onClick={() => setMainTab(tab.id)}
+                  onClick={() => { if (tab.id === "terminal") setTerminalOpened(true); if (tab.id === "paper") setPaperOpened(true); setMainTab(tab.id); }}
                 >
                   <span>{tab.label}</span>
                   {tab.id === 'editor' && openFiles.length > 0 && (
@@ -198,21 +97,7 @@ export function ChatContainer() {
                   )}
                 </button>
 
-                {/* Optional tab close button */}
-                {!isCore && (
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      disableTab(tab.id);
-                    }}
-                    className="w-4 h-4 rounded flex items-center justify-center text-text-dim hover:text-error hover:bg-surface-hover transition-colors ml-0.5"
-                    title={`Hide ${tab.label}`}
-                    aria-label={`Close ${tab.label} tab`}
-                  >
-                    <X className="w-3 h-3" />
-                  </button>
-                )}
+
               </div>
             );
           })}
@@ -235,7 +120,7 @@ export function ChatContainer() {
                   if (mainTab === 'image') setMainTab('agent');
                 }}
                 title="Close image"
-                aria-label="Close image tab"
+                aria-label="Close preview tab"
               >
                 <X className="w-3 h-3" />
               </button>
@@ -243,12 +128,7 @@ export function ChatContainer() {
           )}
         </div>
 
-        {/* Add Tab Picker */}
-        <StudioTabsPicker />
       </div>
-
-      {/* Generative Tab Suggestion Banner */}
-      <GenerativeTabPromptBanner />
 
       {/* Agent tab */}
       <div
@@ -276,6 +156,13 @@ export function ChatContainer() {
             <p className="text-lg sm:text-xl text-text-dim animate-[fade-in_0.6s_ease-out]">
               What would you like to research?
             </p>
+            <div className="mt-6 flex flex-wrap justify-center gap-2 max-w-xl">
+              {[
+                ['Review literature', 'Review the literature on my research question. Compare the methods, evidence and limitations, and save verified sources.'],
+                ['Design an experiment', 'Help me turn my research question into a testable hypothesis with matched baselines, metrics, a compute budget and reproducible experiments.'],
+                ['Write a paper', 'Help me write a complete research paper from verified sources and real experiment results. Start by assessing the evidence and planning the outline.'],
+              ].map(([label, prompt]) => <button key={label} type="button" onClick={() => setInputText(prompt)} className="text-sm px-3 py-2 border border-border rounded-lg hover:bg-surface-hover">{label}</button>)}
+            </div>
           </div>
         )}
 
@@ -357,222 +244,36 @@ export function ChatContainer() {
         className={`flex flex-col flex-1 overflow-hidden ${mainTab === 'terminal' ? '' : 'hidden'}`}
       >
         <Suspense fallback={<div className="flex-1 flex items-center justify-center text-text-dim">Loading...</div>}>
-          <TerminalPanel
+          {(terminalOpened || mainTab === 'terminal') && <TerminalPanel
             projectUuid={activeProject?.uuid || null}
             visible={mainTab === 'terminal'}
             onConnectionChange={setTerminalConnected}
-          />
+          />}
         </Suspense>
       </div>
 
-      {/* Optional Specialized Studios (rendered when active/enabled) */}
-      {enabledTabs.includes('workflow') && (
-        <div
-          role="tabpanel"
-          className={`flex flex-col flex-1 overflow-hidden ${mainTab === 'workflow' ? '' : 'hidden'}`}
-        >
-          <Suspense
-            fallback={
-              <div className="flex-1 flex items-center justify-center text-text-dim">
-                Loading Workflow Studio...
-              </div>
-            }
-          >
-            <ResearchWorkflowStudio />
-          </Suspense>
-        </div>
-      )}
-
-      {enabledTabs.includes('paper') && (
-        <div
-          role="tabpanel"
-          className={`flex flex-col flex-1 overflow-hidden ${mainTab === 'paper' ? '' : 'hidden'}`}
-        >
-          <Suspense
-            fallback={
-              <div className="flex-1 flex items-center justify-center text-text-dim">
-                Loading Paper Studio...
-              </div>
-            }
-          >
-            <PaperStudio />
-          </Suspense>
-        </div>
-      )}
-
-      {enabledTabs.includes('research') && (
-        <div
-          role="tabpanel"
-          className={`flex flex-col flex-1 overflow-hidden ${mainTab === 'research' ? '' : 'hidden'}`}
-        >
-          <Suspense
-            fallback={
-              <div className="flex-1 flex items-center justify-center text-text-dim">
-                Loading Citation Graph...
-              </div>
-            }
-          >
-            <CitationGraph />
-          </Suspense>
-        </div>
-      )}
-
-      {enabledTabs.includes('experiments') && (
-        <div
-          role="tabpanel"
-          className={`flex flex-col flex-1 overflow-hidden ${mainTab === 'experiments' ? '' : 'hidden'}`}
-        >
-          <Suspense
-            fallback={
-              <div className="flex-1 flex items-center justify-center text-text-dim">
-                Loading Experiment Dashboard...
-              </div>
-            }
-          >
-            <RunDashboard />
-          </Suspense>
-        </div>
-      )}
-
-      {enabledTabs.includes('datasets') && (
-        <div
-          role="tabpanel"
-          className={`flex flex-col flex-1 overflow-hidden ${mainTab === 'datasets' ? '' : 'hidden'}`}
-        >
-          <Suspense
-            fallback={
-              <div className="flex-1 flex items-center justify-center text-text-dim">
-                Loading Dataset Studio...
-              </div>
-            }
-          >
-            <DatasetStudio />
-          </Suspense>
-        </div>
-      )}
-
-      {enabledTabs.includes('sweeps') && (
-        <div
-          role="tabpanel"
-          className={`flex flex-col flex-1 overflow-hidden ${mainTab === 'sweeps' ? '' : 'hidden'}`}
-        >
-          <Suspense
-            fallback={
-              <div className="flex-1 flex items-center justify-center text-text-dim">
-                Loading Sweep Studio...
-              </div>
-            }
-          >
-            <SweepStudio projectId={activeProject?.uuid} />
-          </Suspense>
-        </div>
-      )}
-
-      {enabledTabs.includes('models') && (
-        <div
-          role="tabpanel"
-          className={`flex flex-col flex-1 overflow-hidden ${mainTab === 'models' ? '' : 'hidden'}`}
-        >
-          <Suspense
-            fallback={
-              <div className="flex-1 flex items-center justify-center text-text-dim">
-                Loading Model Studio...
-              </div>
-            }
-          >
-            <ModelStudio />
-          </Suspense>
-        </div>
-      )}
-
-      {enabledTabs.includes('figures') && (
-        <div
-          role="tabpanel"
-          className={`flex flex-col flex-1 overflow-hidden ${mainTab === 'figures' ? '' : 'hidden'}`}
-        >
-          <Suspense
-            fallback={
-              <div className="flex-1 flex items-center justify-center text-text-dim">
-                Loading Figure Studio...
-              </div>
-            }
-          >
-            <FigureStudio projectId={activeProject?.uuid} />
-          </Suspense>
-        </div>
-      )}
-
-      {enabledTabs.includes('ablation') && (
-        <div
-          role="tabpanel"
-          className={`flex flex-col flex-1 overflow-hidden ${mainTab === 'ablation' ? '' : 'hidden'}`}
-        >
-          <Suspense
-            fallback={
-              <div className="flex-1 flex items-center justify-center text-text-dim">
-                Loading Ablation Studio...
-              </div>
-            }
-          >
-            <AblationStudio projectId={activeProject?.uuid} />
-          </Suspense>
-        </div>
-      )}
-
-      {enabledTabs.includes('reproducibility') && (
-        <div
-          role="tabpanel"
-          className={`flex flex-col flex-1 overflow-hidden ${mainTab === 'reproducibility' ? '' : 'hidden'}`}
-        >
-          <Suspense
-            fallback={
-              <div className="flex-1 flex items-center justify-center text-text-dim">
-                Loading Reproducibility Studio...
-              </div>
-            }
-          >
-            <ReproducibilityStudio />
-          </Suspense>
-        </div>
-      )}
-
-      {enabledTabs.includes('review') && (
-        <div
-          role="tabpanel"
-          className={`flex flex-col flex-1 overflow-hidden ${mainTab === 'review' ? '' : 'hidden'}`}
-        >
-          <Suspense
-            fallback={
-              <div className="flex-1 flex items-center justify-center text-text-dim">
-                Loading Peer Review Studio...
-              </div>
-            }
-          >
-            <PeerReviewStudio />
-          </Suspense>
-        </div>
-      )}
-
-      {enabledTabs.includes('eval') && (
-        <div
-          role="tabpanel"
-          className={`flex flex-col flex-1 overflow-hidden ${mainTab === 'eval' ? '' : 'hidden'}`}
-        >
-          <Suspense
-            fallback={
-              <div className="flex-1 flex items-center justify-center text-text-dim">
-                Loading Benchmark Harness...
-              </div>
-            }
-          >
-            <EvalBenchmarkDashboard />
+      {(paperOpened || mainTab === 'paper') && (
+        <div role="tabpanel" className={`flex flex-col flex-1 overflow-hidden ${mainTab === 'paper' ? '' : 'hidden'}`}>
+          <Suspense fallback={<div className="p-6 text-text-dim">Loading paper…</div>}>
+            <PaperStudio key={currentConvUuid || "new"} />
           </Suspense>
         </div>
       )}
 
       {/* Image tab */}
       {mainTab === 'image' && imageTab && (
-        <ImageViewer src={imageTab.url} filename={imageTab.path.split('/').pop() || 'image'} />
+        imageTab.path.toLowerCase().endsWith('.pdf') ? (
+          <div className="flex flex-col flex-1 min-h-0">
+            <div className="p-3 border-b border-border flex items-center gap-3 text-sm">
+              <span className="flex-1 truncate">{imageTab.path.split('/').pop()}</span>
+              <a href={imageTab.url} target="_blank" rel="noreferrer" className="text-primary">Open PDF</a>
+              <a href={imageTab.url} download className="text-primary">Download</a>
+            </div>
+            <Suspense fallback={<p className="p-4 text-text-dim">Loading PDF viewer…</p>}>
+              <PdfViewer src={imageTab.url} />
+            </Suspense>
+          </div>
+        ) : <ImageViewer src={imageTab.url} filename={imageTab.path.split('/').pop() || 'image'} />
       )}
     </div>
   );

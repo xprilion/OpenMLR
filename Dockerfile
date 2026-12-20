@@ -3,7 +3,7 @@
 # Usage: docker build -t openmlr . && docker run -p 3000:3000 openmlr
 
 # ── Stage 1: Build frontend SPA ───────────────────────────
-FROM node:20-slim AS frontend-build
+FROM node:22-slim AS frontend-build
 
 WORKDIR /app
 

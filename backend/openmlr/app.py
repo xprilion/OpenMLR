@@ -125,6 +125,7 @@ from .routes.review import router as review_router
 from .routes.settings import router as settings_router
 from .routes.sweeps import router as sweeps_router
 from .routes.terminal import router as terminal_router
+from .routes.writing import router as writing_router
 
 app.include_router(auth_router)
 app.include_router(agent_router)
@@ -145,6 +146,7 @@ app.include_router(figures_router)
 app.include_router(reproducibility_router)
 app.include_router(ablation_router)
 app.include_router(terminal_router)
+app.include_router(writing_router)
 
 
 # ── Global error handler ────────────────────────────────

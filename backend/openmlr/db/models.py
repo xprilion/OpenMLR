@@ -227,7 +227,7 @@ class ResearchCorpus(Base):
     source = Column(String(50), nullable=False)  # arxiv, semantic_scholar, openalex, manual
     sections = Column(JSON, nullable=True)  # parsed sections if read
     notes = Column(Text, nullable=True)
-    tags = Column(ARRAY(String), nullable=True)
+    tags = Column(ARRAY(String).with_variant(JSON(), "sqlite"), nullable=True)
     created_at = Column(DateTime(timezone=True), default=_utcnow, nullable=False)
 
     user = relationship("User", back_populates="research_corpus")
